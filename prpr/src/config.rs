@@ -47,17 +47,12 @@ impl Mods {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub enum EffectQuality {
+    #[default]
     High,
     Medium,
     Low,
-}
-
-impl Default for EffectQuality {
-    fn default() -> Self {
-        Self::High
-    }
 }
 
 impl EffectQuality {

@@ -51,6 +51,11 @@ item-chart-debug = Hiển thị line ID
 item-chart-debug-sub = Hiển thị ID và hướng của line
 item-touch-debug = Hiển thị điểm chạm
 item-touch-debug-sub = Hiển thị điểm chạm khi bạn chạm vào màn hình
+item-export-logs = Xuất nhật ký
+item-export-logs-sub = Xuất nhật ký của bảy ngày gần nhất thành tệp ZIP để báo cáo sự cố.
+item-export-logs-button = Xuất
+log-exporting = Đang xuất nhật ký…
+log-export-failed = Không thể xuất nhật ký
 load-cali-failed = Không thể tải âm thanh hiệu chỉnh
 about-content =
     Phira v{ $version }
@@ -99,3 +104,4 @@ item-ap-fc-indicator-sub = Dùng màu đường phán đoán để hiển thị 
 item-preferred-sample-rate = Sample rate ưu tiên
 preferred-sample-rate-default = Mặc định hệ thống
 item-audio-buffer-size = Kích thước bộ đệm audio
+item-offline-sub-hykb = Các bảng xếp hạng và bảng điểm trực tuyến không được tải lên, và điểm số cũng không được cập nhật.

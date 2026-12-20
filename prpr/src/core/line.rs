@@ -231,6 +231,7 @@ impl JudgeLine {
             .append_translation(&self.fetch_pos(res, lines))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &self,
         ui: &mut Ui,
@@ -259,8 +260,19 @@ impl JudgeLine {
                         if color.a <= 0.001 {
                             return;
                         }
-                        let len = res.info.line_length;
-                        draw_line(-len, 0., len, 0., if line_scaled { 0.0076 } else { 0.01 }, color);
+                        let len = if settings.line_reference_y_axis {
+                            res.info.line_length * settings.line_length_scale / res.aspect_ratio
+                        } else {
+                            res.info.line_length * settings.line_length_scale
+                        };
+                        let thickness = if settings.line_reference_y_axis {
+                            0.0150 / res.aspect_ratio
+                        } else if line_scaled {
+                            0.0076
+                        } else {
+                            0.0100
+                        };
+                        draw_line(-len, 0., len, 0., thickness, color);
                     }
                     JudgeLineKind::Texture(texture, _) => {
                         let mut color = color.unwrap_or(WHITE);
