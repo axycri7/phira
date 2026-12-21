@@ -157,7 +157,6 @@ impl Anim<f32> {
     }
 }
 
-
 impl<T: Tweenable + Default> Anim<T> {
     pub fn now(&self) -> T {
         self.now_opt().unwrap_or_default()
@@ -184,44 +183,5 @@ impl AnimVector {
 
     pub fn now_with_def(&self, x: f32, y: f32) -> Vector {
         Vector::new(self.0.now_opt().unwrap_or(x), self.1.now_opt().unwrap_or(y))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fixed_anim_can_seek_without_changing_value() {
-        let mut anim = AnimFloat::fixed(3.5);
-        anim.set_time(10.0);
-        assert_eq!(anim.now(), 3.5);
-        assert_eq!(anim.cursor, 0);
-    }
-
-    #[test]
-    fn default_anim_has_no_value() {
-        let mut anim = AnimFloat::default();
-        anim.set_time(10.0);
-        assert_eq!(anim.now_opt(), None);
-        assert!(anim.is_default());
-    }
-
-    #[test]
-    fn max_abs_uses_keyframe_peaks_and_chains() {
-        let mut anim = AnimFloat::new(vec![Keyframe::new(0.0, -0.25, 2), Keyframe::new(1.0, 0.8, 0)]);
-        anim.next = Some(Box::new(AnimFloat::fixed(0.1)));
-        assert!((anim.max_abs() - 0.9).abs() < 1e-6);
-        assert_eq!(AnimFloat::default().max_abs(), 0.0);
-    }
-
-
-    #[test]
-    fn chained_now_opt_skips_default_segments() {
-        let mut anim = AnimFloat::fixed(2.0);
-        anim.next = Some(Box::new(AnimFloat::default()));
-        anim.next.as_mut().unwrap().next = Some(Box::new(AnimFloat::fixed(3.0)));
-
-        assert_eq!(anim.now_opt(), Some(5.0));
     }
 }

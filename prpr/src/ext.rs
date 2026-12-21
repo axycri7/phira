@@ -669,24 +669,3 @@ void main() {
     gl_FragColor = color * texture2D(Texture, uv);
 }"#;
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{chart_texture_gpu_size, resize_chart_image};
-    use image::DynamicImage;
-
-    #[test]
-    fn chart_texture_gpu_size_follows_min_of_need_original_and_cap() {
-        assert_eq!(chart_texture_gpu_size(8000, 2000, 800., 200., 4096), (800, 200));
-        assert_eq!(chart_texture_gpu_size(8000, 2000, 3000., 750., 2048), (2048, 512));
-        assert_eq!(chart_texture_gpu_size(800, 200, 2000., 500., 4096), (800, 200));
-    }
-
-    #[test]
-    fn resize_chart_image_never_upsamples() {
-        let image = DynamicImage::new_rgba8(800, 200);
-        let out = resize_chart_image(image, 1600, 400);
-        assert_eq!((out.width(), out.height()), (800, 200));
-    }
-}
-

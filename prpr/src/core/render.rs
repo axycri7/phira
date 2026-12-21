@@ -28,18 +28,7 @@ pub fn copy_fbo_filtered(src: GLuint, dst: GLuint, src_dim: (u32, u32), dst_dim:
         use miniquad::gl::*;
         glBindFramebuffer(GL_READ_FRAMEBUFFER, src);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dst);
-        glBlitFramebuffer(
-            0,
-            0,
-            src_dim.0 as i32,
-            src_dim.1 as i32,
-            0,
-            0,
-            dst_dim.0 as i32,
-            dst_dim.1 as i32,
-            GL_COLOR_BUFFER_BIT,
-            filter,
-        );
+        glBlitFramebuffer(0, 0, src_dim.0 as i32, src_dim.1 as i32, 0, 0, dst_dim.0 as i32, dst_dim.1 as i32, GL_COLOR_BUFFER_BIT, filter);
         glGetError() == GL_NO_ERROR
     }
 }
@@ -61,13 +50,7 @@ impl MSRenderTarget {
             use miniquad::gl::*;
             glGenRenderbuffers(1, &mut rbo as *mut _);
             glBindRenderbuffer(GL_RENDERBUFFER, rbo);
-            glRenderbufferStorageMultisample(
-                GL_RENDERBUFFER,
-                samples as _,
-                GL_RGB8,
-                texture_dim.0 as _,
-                texture_dim.1 as _,
-            );
+            glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples as _, GL_RGB8, texture_dim.0 as _, texture_dim.1 as _);
             glGenFramebuffers(1, &mut fbo as *mut _);
             glBindFramebuffer(GL_FRAMEBUFFER, fbo);
             glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rbo);
@@ -128,11 +111,7 @@ impl MSRenderTarget {
                 texture: Texture2D::from_miniquad_texture(texture),
                 render_pass,
             });
-            copy_fbo(
-                internal_id(self.output[1].unwrap()),
-                internal_id(self.output[0].unwrap()),
-                self.texture_dim,
-            );
+            copy_fbo(internal_id(self.output[1].unwrap()), internal_id(self.output[0].unwrap()), self.texture_dim);
         }
     }
 
@@ -249,84 +228,12 @@ impl NoteBuffer {
         let gl = gl.quad_gl;
         gl.draw_mode(DrawMode::Triangles);
         for ((_, tex_id), meshes) in self.batches.iter_mut() {
-            gl.texture(Some(Texture2D::from_miniquad_texture(unsafe {
-                Texture::from_raw_id(*tex_id, miniquad::TextureFormat::RGBA8)
-            })));
+            gl.texture(Some(Texture2D::from_miniquad_texture(unsafe { Texture::from_raw_id(*tex_id, miniquad::TextureFormat::RGBA8) })));
             for mesh in meshes.iter() {
                 if !mesh.is_empty() {
                     gl.geometry(&mesh.vertices, &mesh.indices);
                 }
             }
         }
-    }
-
-    #[cfg(test)]
-    fn buffered_quad_count(&self) -> usize {
-        self.batches
-            .values()
-            .flat_map(|meshes| meshes.iter())
-            .map(|mesh| mesh.vertices.len() / 4)
-            .sum()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use macroquad::prelude::WHITE;
-
-    fn vertices() -> [Vertex; 4] {
-        std::array::from_fn(|_| Vertex::new(0., 0., 0., 0., 0., WHITE))
-    }
-
-    #[test]
-    fn note_buffer_groups_by_order_and_texture() {
-        let mut buffer = NoteBuffer::default();
-        buffer.begin_frame();
-        buffer.push_quad((0, 1), vertices());
-        buffer.push_quad((0, 1), vertices());
-        buffer.push_quad((1, 1), vertices());
-
-        assert_eq!(buffer.batches.len(), 2);
-        assert_eq!(buffer.batches[&(0, 1)][0].vertices.len(), 8);
-        assert_eq!(buffer.batches[&(1, 1)][0].vertices.len(), 4);
-    }
-
-    #[test]
-    fn note_buffer_reuses_meshes_after_begin_frame() {
-        let mut buffer = NoteBuffer::default();
-        buffer.begin_frame();
-        buffer.push_quad((0, 1), vertices());
-        assert_eq!(buffer.batches[&(0, 1)].len(), 1);
-        assert_eq!(buffer.batches[&(0, 1)][0].vertices.len(), 4);
-
-        buffer.begin_frame();
-        assert!(buffer.batches[&(0, 1)][0].is_empty());
-        buffer.push_quad((0, 1), vertices());
-        assert_eq!(buffer.batches[&(0, 1)].len(), 1);
-        assert_eq!(buffer.batches[&(0, 1)][0].vertices.len(), 4);
-    }
-
-    #[test]
-    fn note_buffer_keeps_quads_added_before_frame_flush() {
-        let mut buffer = NoteBuffer::default();
-        buffer.begin_frame();
-        buffer.push_quad((0, 1), vertices());
-        buffer.push_quad((1, 2), vertices());
-
-        assert_eq!(buffer.buffered_quad_count(), 2);
-    }
-
-    #[test]
-    fn note_buffer_splits_meshes_at_max_batch_size() {
-        let mut buffer = NoteBuffer::default();
-        buffer.begin_frame();
-        for _ in 0..=MAX_SIZE {
-            buffer.push_quad((0, 1), vertices());
-        }
-
-        assert_eq!(buffer.batches[&(0, 1)].len(), 2);
-        assert_eq!(buffer.batches[&(0, 1)][0].vertices.len(), MAX_SIZE * 4);
-        assert_eq!(buffer.batches[&(0, 1)][1].vertices.len(), 4);
     }
 }

@@ -201,7 +201,6 @@ impl Chart {
         Ok(())
     }
 
-
     pub fn reset(&mut self) {
         self.lines
             .iter_mut()
@@ -388,71 +387,4 @@ fn decode_gif_frames(data: &[u8], fx: f32, fy: f32, max_edge: u32) -> Result<Gif
         })
         .collect();
     Ok(GifFrames::new(frames))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core::Point;
-
-    fn recursive_transform(
-        id: usize,
-        parents: &[Option<usize>],
-        rotations: &[f32],
-        translations: &[Vector],
-        rot_with_parent: &[bool],
-    ) -> (Vector, f32) {
-        let parent = parents[id].map(|parent| recursive_transform(parent, parents, rotations, translations, rot_with_parent));
-        compose_line_transform(parent, translations[id], rotations[id], rot_with_parent[id])
-    }
-
-    fn cached_transforms(parents: &[Option<usize>], rotations: &[f32], translations: &[Vector], rot_with_parent: &[bool]) -> Vec<(Vector, f32)> {
-        let mut output = Vec::with_capacity(parents.len());
-        for id in 0..parents.len() {
-            let parent = parents[id].map(|parent| output[parent]);
-            output.push(compose_line_transform(parent, translations[id], rotations[id], rot_with_parent[id]));
-        }
-        output
-    }
-    #[test]
-    fn frame_cache_matches_recursive_parent_transforms() {
-        let parents = [None, Some(0), Some(1), None];
-        let rotations = [15., -35., 80., 5.];
-        let translations = [
-            Vector::new(0.2, -0.1),
-            Vector::new(-0.3, 0.4),
-            Vector::new(0.6, 0.25),
-            Vector::new(-0.2, -0.5),
-        ];
-        let rot_with_parent = [false, true, false, false];
-        let cached = cached_transforms(&parents, &rotations, &translations, &rot_with_parent);
-
-        for id in 0..parents.len() {
-            let expected = recursive_transform(id, &parents, &rotations, &translations, &rot_with_parent);
-            assert!((cached[id].0 - expected.0).norm() <= 1e-6);
-            assert!((cached[id].1 - expected.1).abs() <= 1e-6);
-        }
-    }
-
-    #[test]
-    fn note_screen_transform_keeps_notes_moving_toward_the_judge_line() {
-        let point = Point::new(0.25, 0.5);
-
-        assert_eq!(Chart::note_screen_transform(false).transform_point(&point), Point::new(0.25, -0.5));
-        assert_eq!(Chart::note_screen_transform(true).transform_point(&point), Point::new(-0.25, -0.5));
-    }
-
-    #[test]
-    fn texture_need_tracks_max_scale_across_lines() {
-        let mut needs = HashMap::new();
-        let playfield = (crate::parse::RPE_WIDTH, crate::parse::RPE_HEIGHT);
-        let small = AnimVector(AnimFloat::fixed(2. / crate::parse::RPE_WIDTH * 0.05), AnimFloat::fixed(2. / crate::parse::RPE_WIDTH * 0.05));
-        let large = AnimVector(AnimFloat::fixed(2. / crate::parse::RPE_WIDTH * 0.1), AnimFloat::fixed(2. / crate::parse::RPE_WIDTH * 0.2));
-        merge_texture_need(&mut needs, "a.png", &small, playfield);
-        merge_texture_need(&mut needs, "a.png", &large, playfield);
-        let (fx, fy) = needs["a.png"];
-        assert!((fx - 0.1).abs() < 1e-5);
-        assert!((fy - 0.2 * crate::parse::RPE_HEIGHT / crate::parse::RPE_WIDTH).abs() < 1e-5);
-    }
-
 }

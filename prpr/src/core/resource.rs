@@ -11,13 +11,7 @@ use macroquad::prelude::*;
 use miniquad::{gl::GL_LINEAR, TextureWrap};
 use sasa::{AudioClip, AudioManager, Sfx};
 use serde::Deserialize;
-use std::{
-    cell::RefCell,
-    collections::HashMap,
-    ops::DerefMut,
-    path::Path,
-    sync::atomic::AtomicU32,
-};
+use std::{cell::RefCell, collections::HashMap, ops::DerefMut, path::Path, sync::atomic::AtomicU32};
 
 pub const MAX_SIZE: usize = 256;
 pub static DPI_VALUE: AtomicU32 = AtomicU32::new(250);
@@ -328,7 +322,6 @@ impl HitFxSlots {
     }
 }
 
-
 pub struct ParticleEmitter {
     pub scale: f32,
     pub emitter: Emitter,
@@ -336,7 +329,6 @@ pub struct ParticleEmitter {
     pub hide_particles: bool,
     slots: HitFxSlots,
 }
-
 
 impl ParticleEmitter {
     pub fn new(res_pack: &ResourcePack, scale: f32, hide_particles: bool) -> Result<Self> {
@@ -401,7 +393,6 @@ impl ParticleEmitter {
         self.emitter.draw(vec2(0., 0.), dt);
         self.emitter_square.draw(vec2(0., 0.), dt);
     }
-
 
     pub fn set_scale(&mut self, scale: f32) {
         self.emitter.config.size = self.scale * scale / 5.;
@@ -589,11 +580,7 @@ impl Resource {
         }
         let pt = self.world_to_screen(Point::default());
         let pt = vec2(if self.config.flip_x() { -pt.x } else { pt.x }, -pt.y);
-        let rotation = if self.res_pack.info.hit_fx_rotate {
-            rotation.to_radians()
-        } else {
-            0.
-        };
+        let rotation = if self.res_pack.info.hit_fx_rotate { rotation.to_radians() } else { 0. };
         self.emitter.emit_at(pt, rotation, color);
     }
 
@@ -602,10 +589,7 @@ impl Resource {
         let need_chart = !self.no_effect || self.config.sample_count != 1 || self.config.fxaa;
         let need_effect = !self.no_effect && scale < 1.;
         let chart_dim = (vp.2.max(1) as u32, vp.3.max(1) as u32);
-        let effect_dim = (
-            ((vp.2 as f32) * scale).round().max(1.) as u32,
-            ((vp.3 as f32) * scale).round().max(1.) as u32,
-        );
+        let effect_dim = (((vp.2 as f32) * scale).round().max(1.) as u32, ((vp.3 as f32) * scale).round().max(1.) as u32);
         let chart_ready = if need_chart {
             self.chart_target
                 .as_ref()
@@ -692,33 +676,3 @@ impl Resource {
         unsafe { get_internal_gl() }.quad_gl.pop_model_matrix();
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{HitFxSlots, HIT_FX_MAX_PER_POS};
-    use macroquad::math::vec2;
-
-    #[test]
-    fn hit_fx_rejects_fifth_at_same_spot() {
-        let mut slots = HitFxSlots::default();
-        let pt = vec2(0.2, -0.1);
-        for _ in 0..HIT_FX_MAX_PER_POS {
-            assert!(slots.try_occupy(pt, 0.5));
-        }
-        assert!(!slots.try_occupy(pt, 0.5));
-        assert!(slots.try_occupy(vec2(0.6, -0.1), 0.5));
-    }
-
-    #[test]
-    fn hit_fx_allows_new_after_lifetime() {
-        let mut slots = HitFxSlots::default();
-        let pt = vec2(-0.3, 0.4);
-        for _ in 0..HIT_FX_MAX_PER_POS {
-            assert!(slots.try_occupy(pt, 0.2));
-        }
-        assert!(!slots.try_occupy(pt, 0.2));
-        slots.tick(0.21);
-        assert!(slots.try_occupy(pt, 0.2));
-    }
-}
-

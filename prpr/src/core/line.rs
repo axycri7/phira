@@ -46,7 +46,6 @@ pub struct GifFrames {
     total_time: u128,
 }
 
-
 impl GifFrames {
     pub fn new(frames: Vec<(u128, SafeTexture)>) -> Self {
         let total_time = frames.iter().map(|(time, _)| *time).sum();
@@ -85,17 +84,11 @@ pub enum JudgeLineKind {
 }
 
 #[derive(Clone)]
-struct NoteGroup {
-    start: usize,
-    end: usize,
-}
-
-#[derive(Clone)]
 pub struct JudgeLineCache {
     update_order: Vec<u32>,
     not_plain_count: usize,
-    above_groups: Vec<NoteGroup>,
-    below_groups: Vec<NoteGroup>,
+    above_indices: Vec<usize>,
+    below_indices: Vec<usize>,
 }
 
 impl JudgeLineCache {
@@ -105,8 +98,8 @@ impl JudgeLineCache {
         let mut res = Self {
             update_order: Vec::new(),
             not_plain_count: 0,
-            above_groups: Vec::new(),
-            below_groups: Vec::new(),
+            above_indices: Vec::new(),
+            below_indices: Vec::new(),
         };
         res.reset(notes);
         res
@@ -114,12 +107,12 @@ impl JudgeLineCache {
 
     pub(crate) fn reset(&mut self, notes: &mut [Note]) {
         self.update_order = (0..notes.len() as u32).collect();
-        self.above_groups.clear();
-        self.below_groups.clear();
+        self.above_indices.clear();
+        self.below_indices.clear();
         let mut index = notes.iter().position(|it| it.plain()).unwrap_or(notes.len());
         self.not_plain_count = index;
         while notes.get(index).is_some_and(|it| it.above) {
-            let start = index;
+            self.above_indices.push(index);
             let speed = notes[index].speed;
             loop {
                 index += 1;
@@ -127,10 +120,9 @@ impl JudgeLineCache {
                     break;
                 }
             }
-            self.above_groups.push(NoteGroup { start, end: index });
         }
         while index != notes.len() {
-            let start = index;
+            self.below_indices.push(index);
             let speed = notes[index].speed;
             loop {
                 index += 1;
@@ -138,21 +130,7 @@ impl JudgeLineCache {
                     break;
                 }
             }
-            self.below_groups.push(NoteGroup { start, end: index });
         }
-    }
-
-    fn advance_visible_groups(&mut self, notes: &[Note]) {
-        fn advance(groups: &mut Vec<NoteGroup>, notes: &[Note]) {
-            groups.retain_mut(|group| {
-                while group.start < group.end && matches!(notes[group.start].judge, JudgeStatus::Judged) {
-                    group.start += 1;
-                }
-                group.start < group.end
-            });
-        }
-        advance(&mut self.above_groups, notes);
-        advance(&mut self.below_groups, notes);
     }
 }
 
@@ -203,7 +181,30 @@ impl JudgeLine {
             _ => {}
         }
         self.color.set_time(res.time);
-        self.cache.advance_visible_groups(&self.notes);
+        self.cache.above_indices.retain_mut(|index| {
+            while matches!(self.notes[*index].judge, JudgeStatus::Judged) {
+                if self
+                    .notes
+                    .get(*index + 1)
+                    .is_some_and(|it| it.above && it.speed == self.notes[*index].speed)
+                {
+                    *index += 1;
+                } else {
+                    return false;
+                }
+            }
+            true
+        });
+        self.cache.below_indices.retain_mut(|index| {
+            while matches!(self.notes[*index].judge, JudgeStatus::Judged) {
+                if self.notes.get(*index + 1).is_some_and(|it| it.speed == self.notes[*index].speed) {
+                    *index += 1;
+                } else {
+                    return false;
+                }
+            }
+            true
+        });
     }
 
     pub fn fetch_rot(&self, lines: &[JudgeLine]) -> f32 {
@@ -444,10 +445,13 @@ impl JudgeLine {
             for note in self.notes.iter().take(self.cache.not_plain_count).filter(|it| it.above) {
                 note.render(res, &mut config);
             }
-            for group in &self.cache.above_groups {
-                let speed = self.notes[group.start].speed;
+            for index in &self.cache.above_indices {
+                let speed = self.notes[*index].speed;
                 let limit = height_above as f64 / speed;
-                for note in self.notes[group.start..group.end].iter() {
+                for note in self.notes[*index..].iter() {
+                    if !note.above || speed != note.speed {
+                        break;
+                    }
                     if agg && note.height - config.line_height + note.object.translation.1.now() as f64 > limit {
                         break;
                     }
@@ -458,10 +462,13 @@ impl JudgeLine {
                 for note in self.notes.iter().take(self.cache.not_plain_count).filter(|it| !it.above) {
                     note.render(res, &mut config);
                 }
-                for group in &self.cache.below_groups {
-                    let speed = self.notes[group.start].speed;
+                for index in &self.cache.below_indices {
+                    let speed = self.notes[*index].speed;
                     let limit = height_below as f64 / speed;
-                    for note in self.notes[group.start..group.end].iter() {
+                    for note in self.notes[*index..].iter() {
+                        if speed != note.speed {
+                            break;
+                        }
                         if agg && note.height - config.line_height + note.object.translation.1.now() as f64 > limit {
                             break;
                         }
@@ -470,85 +477,5 @@ impl JudgeLine {
                 }
             });
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core::{AnimFloat, AnimVector, Keyframe, NoteKind};
-    use crate::judge::{HitSound, JudgeStatus};
-
-    fn note(height: f64, speed: f64, above: bool, plain: bool) -> Note {
-        Note {
-            object: Object {
-                translation: if plain {
-                    Default::default()
-                } else {
-                    AnimVector(AnimFloat::default(), AnimFloat::new(vec![Keyframe::new(0., 0., 0), Keyframe::new(1., 1., 0)]))
-                },
-                ..Default::default()
-            },
-            kind: NoteKind::Click,
-            hitsound: HitSound::Click,
-            time: height,
-            height,
-            speed,
-            color: WHITE,
-            fx_color: None,
-            judge_area: 1.0,
-            above,
-            multiple_hint: false,
-            fake: false,
-            judge: JudgeStatus::NotJudged,
-        }
-    }
-
-    #[test]
-    fn judge_line_cache_groups_plain_notes_by_side_and_speed() {
-        let mut notes = vec![
-            note(4.0, 2.0, false, true),
-            note(1.0, 1.0, true, true),
-            note(3.0, 2.0, true, true),
-            note(2.0, 1.0, false, true),
-            note(0.0, 1.0, true, false),
-        ];
-
-        let cache = JudgeLineCache::new(&mut notes);
-
-        assert_eq!(cache.not_plain_count, 1);
-        assert_eq!(cache.above_groups.iter().map(|it| (it.start, it.end)).collect::<Vec<_>>(), vec![(1, 2), (2, 3)]);
-        assert_eq!(cache.below_groups.iter().map(|it| (it.start, it.end)).collect::<Vec<_>>(), vec![(3, 4), (4, 5)]);
-        assert!(notes[cache.above_groups[0].start].above);
-        assert_eq!(notes[cache.above_groups[0].start].speed, 1.0);
-        assert!(notes[cache.above_groups[1].start].above);
-        assert_eq!(notes[cache.above_groups[1].start].speed, 2.0);
-        assert!(!notes[cache.below_groups[0].start].above);
-        assert_eq!(notes[cache.below_groups[0].start].speed, 1.0);
-        assert!(!notes[cache.below_groups[1].start].above);
-        assert_eq!(notes[cache.below_groups[1].start].speed, 2.0);
-    }
-
-    #[test]
-    fn judge_line_cache_advances_visible_windows_past_judged_notes() {
-        let mut notes = vec![note(1.0, 1.0, true, true), note(2.0, 1.0, true, true), note(3.0, 2.0, true, true)];
-        let mut cache = JudgeLineCache::new(&mut notes);
-        notes[cache.above_groups[0].start].judge = JudgeStatus::Judged;
-
-        cache.advance_visible_groups(&notes);
-
-        assert_eq!(cache.above_groups.iter().map(|it| (it.start, it.end)).collect::<Vec<_>>(), vec![(1, 2), (2, 3)]);
-    }
-
-    #[test]
-    fn judge_line_cache_drops_empty_visible_group() {
-        let mut notes = vec![note(1.0, 1.0, true, true), note(2.0, 1.0, true, true), note(3.0, 2.0, true, true)];
-        let mut cache = JudgeLineCache::new(&mut notes);
-        notes[0].judge = JudgeStatus::Judged;
-        notes[1].judge = JudgeStatus::Judged;
-
-        cache.advance_visible_groups(&notes);
-
-        assert_eq!(cache.above_groups.iter().map(|it| (it.start, it.end)).collect::<Vec<_>>(), vec![(2, 3)]);
     }
 }

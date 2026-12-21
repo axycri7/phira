@@ -1,15 +1,16 @@
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use prpr::{
-    bin::BinaryWriter,
+    bin::{BinaryReader, BinaryWriter},
     core::ChartExtra,
     fs::FileSystem,
-    parse::{infer_chart_format_bytes, parse_chart_bytes, ParseOptions},
+    info::ChartFormat,
+    parse::{parse_pec, parse_phigros, parse_rpe},
 };
 use std::{
     any::Any,
     fs::File,
-    io::BufWriter,
+    io::{BufWriter, Cursor},
 };
 
 const HELP: &str = "
@@ -65,11 +66,31 @@ fn main() -> Result<()> {
     let output = output.ok_or_else(|| anyhow!("Missing output"))?;
 
     let bytes = std::fs::read(input).context("Failed to read chart")?;
-    let format = infer_chart_format_bytes(None, &bytes);
+    let format = if let Ok(text) = String::from_utf8(bytes.clone()) {
+        if text.starts_with('{') {
+            if text.contains("\"META\"") {
+                ChartFormat::Rpe
+            } else {
+                ChartFormat::Pgr
+            }
+        } else {
+            ChartFormat::Pec
+        }
+    } else {
+        ChartFormat::Pbc
+    };
 
     let mut fs = Box::new(DummyFileSystem);
     let extra = ChartExtra::default();
-    let chart = pollster::block_on(parse_chart_bytes(&bytes, format, fs.as_mut(), extra, ParseOptions::default()))?;
+    let chart = match format {
+        ChartFormat::Rpe => pollster::block_on(parse_rpe(&String::from_utf8_lossy(&bytes), fs.as_mut(), extra, false)),
+        ChartFormat::Pgr => parse_phigros(&String::from_utf8_lossy(&bytes), extra),
+        ChartFormat::Pec => parse_pec(&String::from_utf8_lossy(&bytes), extra),
+        ChartFormat::Pbc => {
+            let mut r = BinaryReader::new(Cursor::new(&bytes));
+            r.read()
+        }
+    }?;
 
     let output = BufWriter::new(File::create(output)?);
     let mut w = BinaryWriter::new(output);

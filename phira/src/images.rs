@@ -35,9 +35,7 @@ impl Images {
             tokio::task::spawn_blocking(move || -> Result<DynamicImage> {
                 #[cfg(not(target_env = "ohos"))]
                 {
-                    image
-                        .save_with_format(&path, image::ImageFormat::Jpeg)
-                        .context("Failed to save image")?;
+                    image.save_with_format(&path, image::ImageFormat::Jpeg).context("Failed to save image")?;
                 }
                 #[cfg(target_env = "ohos")]
                 {

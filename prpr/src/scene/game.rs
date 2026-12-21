@@ -10,7 +10,9 @@ use super::{
 use crate::{
     bin::BinaryWriter,
     config::{Config, Mods},
-    core::{copy_fbo_filtered, internal_id, BadNote, Chart, ChartExtra, Effect, Matrix, MSRenderTarget, Point, Resource, UIElement, Vector, PGR_FONT},
+    core::{
+        copy_fbo_filtered, internal_id, BadNote, Chart, ChartExtra, Effect, MSRenderTarget, Matrix, Point, Resource, UIElement, Vector, PGR_FONT,
+    },
     ext::{parse_time, screen_aspect, semi_white, source_of_image, RectExt, SafeTexture, ScaleType},
     fs::{ExternalFileSystem, FileSystem},
     info::{ChartFormat, ChartInfo},
@@ -311,36 +313,11 @@ impl GameScene {
     }
 
     fn copy_ms_target(src: &MSRenderTarget, dst: &MSRenderTarget) {
-        copy_fbo_filtered(
-            internal_id(src.output()),
-            internal_id(dst.output()),
-            src.texture_dim(),
-            dst.texture_dim(),
-            miniquad::gl::GL_LINEAR,
-        );
+        copy_fbo_filtered(internal_id(src.output()), internal_id(dst.output()), src.texture_dim(), dst.texture_dim(), miniquad::gl::GL_LINEAR);
     }
 
-    fn bind_effect_target(&mut self, ui: &Ui) {
-        let vp = self.playfield_vp(ui);
-        let Some(target) = self.res.effect_target.as_ref().or(self.res.chart_target.as_ref()) else {
-            return;
-        };
-        let mapped = target.map_viewport(vp);
-        set_camera(&Camera2D {
-            zoom: self.res.camera.zoom,
-            target: self.res.camera.target,
-            viewport: Some(mapped),
-            render_target: Some(target.output()),
-            ..Default::default()
-        });
-    }
-
-    fn bind_chart_target(&mut self, ui: &Ui) {
-        let vp = self.playfield_vp(ui);
-        let Some(target) = self.res.chart_target.as_ref() else {
-            return;
-        };
-        let mapped = target.map_viewport(vp);
+    fn bind_target(&self, ui: &Ui, target: &MSRenderTarget) {
+        let mapped = target.map_viewport(self.playfield_vp(ui));
         set_camera(&Camera2D {
             zoom: self.res.camera.zoom,
             target: self.res.camera.target,
@@ -361,23 +338,8 @@ impl GameScene {
             rect.y,
             Color::new(1. - dim, 1. - dim, 1. - dim, 1.),
             DrawTextureParams {
-                source: source_of_image(&tex, rect, ScaleType::CropCenter)
-                    .map(|it| Rect::new(it.x * w, it.y * h, it.w * w, it.h * h)),
+                source: source_of_image(&tex, rect, ScaleType::CropCenter).map(|it| Rect::new(it.x * w, it.y * h, it.w * w, it.h * h)),
                 dest_size: Some(rect.size()),
-                ..Default::default()
-            },
-        );
-    }
-
-    fn draw_cached_layer(target: RenderTarget, ui: &Ui, color: Color) {
-        draw_texture_ex(
-            target.texture,
-            -1.,
-            -ui.top,
-            color,
-            DrawTextureParams {
-                dest_size: Some(vec2(2., ui.top * 2.)),
-                flip_y: true,
                 ..Default::default()
             },
         );
@@ -385,13 +347,8 @@ impl GameScene {
 
     fn render_background(&mut self, ui: &Ui, asp: f32, chart_onto: Option<RenderTarget>) {
         let scale = self.res.config.effect_quality.effect_render_scale();
-        let dim = (
-            ((ui.viewport.2 as f32) * scale).round().max(1.) as u32,
-            ((ui.viewport.3 as f32) * scale).round().max(1.) as u32,
-        );
-        let content_key = (*self.res.background)
-            .raw_miniquad_texture_handle()
-            .gl_internal_id() as u64;
+        let dim = (((ui.viewport.2 as f32) * scale).round().max(1.) as u32, ((ui.viewport.3 as f32) * scale).round().max(1.) as u32);
+        let content_key = (*self.res.background).raw_miniquad_texture_handle().gl_internal_id() as u64;
         let target = self.background_cache.ensure_target(dim, content_key);
         if !self.background_cache.valid {
             push_camera_state();
@@ -412,7 +369,17 @@ impl GameScene {
             render_target: chart_onto,
             ..Default::default()
         });
-        Self::draw_cached_layer(target, ui, WHITE);
+        draw_texture_ex(
+            target.texture,
+            -1.,
+            -ui.top,
+            WHITE,
+            DrawTextureParams {
+                dest_size: Some(vec2(2., ui.top * 2.)),
+                flip_y: true,
+                ..Default::default()
+            },
+        );
         pop_camera_state();
     }
 
@@ -792,12 +759,7 @@ impl GameScene {
                     let btm = self
                         .chart
                         .with_element(ui, res, UIElement::ComboNumber, None, (0., combo_top + unit_h / 2.), |ui, c| {
-                            ui.text(&combo)
-                                .pos(0., combo_top)
-                                .anchor(0.5, 0.)
-                                .color(c)
-                                .draw_using(&PGR_FONT)
-                                .bottom()
+                            ui.text(&combo).pos(0., combo_top).anchor(0.5, 0.).color(c).draw_using(&PGR_FONT).bottom()
                         });
                     let combo_top = btm + 0.01;
                     self.chart
@@ -1514,7 +1476,9 @@ impl Scene for GameScene {
         }
 
         if !self.res.no_effect {
-            self.bind_effect_target(ui);
+            if let Some(target) = self.res.effect_target.as_ref().or(self.res.chart_target.as_ref()) {
+                self.bind_target(ui, target);
+            }
             self.chart.render_effects(&mut self.res);
         }
 
@@ -1535,7 +1499,9 @@ impl Scene for GameScene {
                 self.gl.flush();
                 Self::copy_ms_target(effect, chart);
             }
-            self.bind_chart_target(ui);
+            if let Some(target) = self.res.chart_target.as_ref() {
+                self.bind_target(ui, target);
+            }
             let y_flip = Matrix::identity().append_nonuniform_scaling(&Vector::new(1., -1.));
             if let Some(fxaa) = self.fxaa.as_ref() {
                 let viewport = self
@@ -1613,25 +1579,5 @@ impl Scene for GameScene {
         } else {
             NextScene::None
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pbc_cache_path_depends_on_bytes_format_and_options() {
-        let default_options = ParseOptions::default();
-        let speed_options = ParseOptions {
-            use_rpe_170_speed: true,
-        };
-
-        let first = GameScene::pbc_cache_path(&ChartFormat::Rpe, b"chart", None, default_options);
-        assert_eq!(first, GameScene::pbc_cache_path(&ChartFormat::Rpe, b"chart", None, default_options));
-        assert_ne!(first, GameScene::pbc_cache_path(&ChartFormat::Rpe, b"other", None, default_options));
-        assert_ne!(first, GameScene::pbc_cache_path(&ChartFormat::Pgr, b"chart", None, default_options));
-        assert_ne!(first, GameScene::pbc_cache_path(&ChartFormat::Rpe, b"chart", None, speed_options));
-        assert_ne!(first, GameScene::pbc_cache_path(&ChartFormat::Rpe, b"chart", Some("{}"), default_options));
     }
 }

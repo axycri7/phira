@@ -190,7 +190,8 @@ impl Effect {
         self.material.set_uniform("screenSize", screen_dim);
         gl.quad_gl.render_pass(Some(target.output().render_pass));
         gl.quad_gl.viewport(Some(viewport));
-        self.material.set_uniform("UVScale", vec2(viewport.2 as f32, viewport.3 as f32) / screen_dim);
+        self.material
+            .set_uniform("UVScale", vec2(viewport.2 as f32, viewport.3 as f32) / screen_dim);
 
         gl_use_material(self.material);
         let top = 1. / if self.global { screen_aspect() } else { aspect_ratio };

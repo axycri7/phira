@@ -79,7 +79,6 @@ impl EffectQuality {
             Self::Low => 1536,
         }
     }
-
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -193,5 +192,4 @@ impl Config {
     pub fn flip_x(&self) -> bool {
         self.has_mod(Mods::FLIP_X)
     }
-
 }

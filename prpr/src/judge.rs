@@ -659,77 +659,55 @@ impl Judge {
                 }
             }
         }
-        let mut keyboard_ptrs = self.notes.iter().map(|(_, st)| *st).collect::<Vec<_>>();
-        let mut keyboard_candidates = vec![None; chart.lines.len()];
-        for line_id in 0..chart.lines.len() {
-            let line = &chart.lines[line_id];
-            let (idx, st) = &self.notes[line_id];
-            let mut ptr = keyboard_ptrs[line_id].max(*st);
-            while ptr < idx.len() {
-                let id = idx[ptr];
-                let note = &line.notes[id as usize];
-                if matches!(note.judge, JudgeStatus::NotJudged) && matches!(note.kind, NoteKind::Click | NoteKind::Hold { .. }) {
-                    keyboard_candidates[line_id] = Some(id);
-                    break;
-                }
-                ptr += 1;
-            }
-            keyboard_ptrs[line_id] = ptr;
-        }
         for _ in 0..keys_down {
-            let Some((line_id, id)) = keyboard_candidates
+            // find the earliest not judged click / hold note
+            if let Some((line_id, id)) = chart
+                .lines
                 .iter()
+                .zip(self.notes.iter())
                 .enumerate()
-                .filter_map(|(line_id, id)| id.map(|id| (line_id, id)))
+                .filter_map(|(line_id, (line, (idx, st)))| {
+                    idx[*st..]
+                        .iter()
+                        .cloned()
+                        .find(|id| {
+                            let note = &line.notes[*id as usize];
+                            matches!(note.judge, JudgeStatus::NotJudged) && matches!(note.kind, NoteKind::Click | NoteKind::Hold { .. })
+                        })
+                        .map(|id| (line_id, id))
+                })
                 .min_by_key(|(line_id, id)| chart.lines[*line_id].notes[*id as usize].time.not_nan())
-            else {
+            {
+                let note = &mut chart.lines[line_id].notes[id as usize];
+                let dt = (t - note.time).abs() / spd;
+                if dt <= if matches!(note.kind, NoteKind::Click) { LIMIT_BAD } else { LIMIT_GOOD } {
+                    match note.kind {
+                        NoteKind::Click => {
+                            note.judge = JudgeStatus::Judged;
+                            judgements.push((
+                                if dt <= LIMIT_PERFECT {
+                                    Judgement::Perfect
+                                } else if dt <= LIMIT_GOOD {
+                                    Judgement::Good
+                                } else {
+                                    Judgement::Bad
+                                },
+                                line_id,
+                                id,
+                                None,
+                            ));
+                        }
+                        NoteKind::Hold { .. } => {
+                            note.hitsound.play(res);
+                            self.judgements.borrow_mut().push((t, line_id as _, id, Err(dt <= LIMIT_PERFECT)));
+                            note.judge = JudgeStatus::Hold(dt <= LIMIT_PERFECT, t, t, false, f64::INFINITY);
+                        }
+                        _ => unreachable!(),
+                    };
+                }
+            } else {
                 break;
-            };
-            let note = &mut chart.lines[line_id].notes[id as usize];
-            let dt = (t - note.time).abs() / spd;
-            if dt > if matches!(note.kind, NoteKind::Click) { LIMIT_BAD } else { LIMIT_GOOD } {
-                break;
             }
-            match note.kind {
-                NoteKind::Click => {
-                    note.judge = JudgeStatus::Judged;
-                    judgements.push((
-                        if dt <= LIMIT_PERFECT {
-                            Judgement::Perfect
-                        } else if dt <= LIMIT_GOOD {
-                            Judgement::Good
-                        } else {
-                            Judgement::Bad
-                        },
-                        line_id,
-                        id,
-                        None,
-                    ));
-                }
-                NoteKind::Hold { .. } => {
-                    note.hitsound.play(res);
-                    self.judgements.borrow_mut().push((t, line_id as _, id, Err(dt <= LIMIT_PERFECT)));
-                    note.judge = JudgeStatus::Hold(dt <= LIMIT_PERFECT, t, t, false, f64::INFINITY);
-                }
-                _ => unreachable!(),
-            };
-            let line = &chart.lines[line_id];
-            let (idx, st) = &self.notes[line_id];
-            let mut ptr = keyboard_ptrs[line_id].max(*st);
-            if ptr < idx.len() && idx[ptr] == id {
-                ptr += 1;
-            }
-            keyboard_candidates[line_id] = None;
-            while ptr < idx.len() {
-                let next_id = idx[ptr];
-                let next_note = &line.notes[next_id as usize];
-                if matches!(next_note.judge, JudgeStatus::NotJudged) && matches!(next_note.kind, NoteKind::Click | NoteKind::Hold { .. }) {
-                    keyboard_candidates[line_id] = Some(next_id);
-                    break;
-                }
-                ptr += 1;
-            }
-            keyboard_ptrs[line_id] = ptr;
         }
         for (line_id, ((line, pos), (idx, st))) in chart.lines.iter_mut().zip(pos.iter()).zip(self.notes.iter()).enumerate() {
             line.object.set_time(t);
@@ -829,10 +807,6 @@ impl Judge {
                 }
             }
         }
-        let transforms = {
-            let cache = chart.frame_cache.borrow();
-            cache.transforms.clone()
-        };
         for (judgement, line_id, id, diff) in judgements {
             let line = &mut chart.lines[line_id];
             let note = &mut line.notes[id as usize];
@@ -840,7 +814,7 @@ impl Judge {
             note.object.set_time(t);
             let line = &chart.lines[line_id];
             let note = &line.notes[id as usize];
-            let line_tr = transforms[line_id];
+            let line_tr = chart.frame_cache.borrow().transforms[line_id];
             self.commit(
                 t,
                 judgement,
