@@ -22,20 +22,16 @@ float random(float seed) {
 
 void main() {
   float enable_shift = float(random(my_trunc(time * speed)) < rate);
+  if (enable_shift < 0.5) {
+    gl_FragColor = texture2D(screenTexture, uv);
+    return;
+  }
 
   vec2 fixed_uv = uv;
-  fixed_uv.x += (random((my_trunc(uv.y * blockCount) / blockCount) + time) - 0.5) * power * enable_shift;
+  fixed_uv.x += (random((my_trunc(uv.y * blockCount) / blockCount) + time) - 0.5) * power;
 
   vec4 pixel_color = texture2D(screenTexture, fixed_uv);
-  pixel_color.r = mix(
-    pixel_color.r,
-    texture2D(screenTexture, fixed_uv + vec2(colorRate, 0.0)).r,
-    enable_shift
-  );
-  pixel_color.b = mix(
-    pixel_color.b,
-    texture2D(screenTexture, fixed_uv + vec2(-colorRate, 0.0)).b,
-    enable_shift
-  );
+  pixel_color.r = texture2D(screenTexture, fixed_uv + vec2(colorRate, 0.0)).r;
+  pixel_color.b = texture2D(screenTexture, fixed_uv + vec2(-colorRate, 0.0)).b;
   gl_FragColor = pixel_color;
 }

@@ -120,12 +120,20 @@ struct HudTextCache {
 }
 
 impl HudTextCache {
-    fn score(&mut self, score: u32) -> &str {
+    fn score_and_accuracy(&mut self, score: u32, accuracy: Option<f64>) -> (&str, Option<&str>) {
         if self.score.is_empty() || self.score_value != score {
             self.score_value = score;
             self.score = format!("{score:07}");
         }
-        &self.score
+        let acc = accuracy.map(|accuracy| {
+            let value = (accuracy * 10000.).round().clamp(0., 10000.) as u32;
+            if self.accuracy.is_empty() || self.accuracy_value != value {
+                self.accuracy_value = value;
+                self.accuracy = format!("{:05.2}%", value as f32 / 100.);
+            }
+            self.accuracy.as_str()
+        });
+        (&self.score, acc)
     }
 
     fn combo(&mut self, combo: u32) -> &str {
@@ -134,15 +142,6 @@ impl HudTextCache {
             self.combo = combo.to_string();
         }
         &self.combo
-    }
-
-    fn accuracy(&mut self, accuracy: f64) -> &str {
-        let value = (accuracy * 10000.).round().clamp(0., 10000.) as u32;
-        if self.accuracy.is_empty() || self.accuracy_value != value {
-            self.accuracy_value = value;
-            self.accuracy = format!("{:05.2}%", value as f32 / 100.);
-        }
-        &self.accuracy
     }
 }
 
@@ -272,16 +271,13 @@ impl GameScene {
         bail!("Cannot find chart file")
     }
 
-    fn blit_chart_target(&mut self, ui: &Ui, asp: f32) {
-        let texture = if self.fxaa.is_some() {
-            self.res.chart_target.as_ref().map(|target| target.output().texture)
+    fn blit_chart_target(&mut self, ui: &Ui, asp: f32, use_effect_target: bool) {
+        let texture = if use_effect_target {
+            self.res.effect_target.as_ref().or(self.res.chart_target.as_ref())
         } else {
-            self.res
-                .effect_target
-                .as_ref()
-                .or(self.res.chart_target.as_ref())
-                .map(|target| target.output().texture)
-        };
+            self.res.chart_target.as_ref()
+        }
+        .map(|target| target.output().texture);
         let Some(texture) = texture else {
             return;
         };
@@ -345,7 +341,7 @@ impl GameScene {
         );
     }
 
-    fn render_background(&mut self, ui: &Ui, asp: f32, chart_onto: Option<RenderTarget>) {
+    fn render_background(&mut self, ui: &Ui, asp: f32, chart_onto: Option<RenderTarget>, use_chart_target: bool) {
         let scale = self.res.config.effect_quality.effect_render_scale();
         let dim = (((ui.viewport.2 as f32) * scale).round().max(1.) as u32, ((ui.viewport.3 as f32) * scale).round().max(1.) as u32);
         let content_key = (*self.res.background).raw_miniquad_texture_handle().gl_internal_id() as u64;
@@ -365,7 +361,7 @@ impl GameScene {
         push_camera_state();
         set_camera(&Camera2D {
             zoom: vec2(1., -asp),
-            viewport: if self.res.chart_target.is_some() { None } else { Some(ui.viewport) },
+            viewport: if use_chart_target { None } else { Some(ui.viewport) },
             render_target: chart_onto,
             ..Default::default()
         });
@@ -696,49 +692,54 @@ impl GameScene {
                 miniquad::native::set_interceptor_state(false);
             }
         }
+        let pause_first_time = self.pause_first_time;
+        let res = &mut self.res;
+        let chart = &self.chart;
+        let hud_text = &mut self.hud_text;
+        let judge = &self.judge;
         ui.alpha(res.alpha, |ui| {
             ui.text("MAGIC BUGFIX TEXT").color(Color::new(0., 0., 0., 0.)).draw();
-            if tm.now() - self.pause_first_time <= PAUSE_CLICK_INTERVAL {
+            if tm.now() - pause_first_time <= PAUSE_CLICK_INTERVAL {
                 ui.fill_circle(pause_center.x, pause_center.y, 0.05, Color::new(1., 1., 1., 0.5));
             }
 
             let margin = 0.03;
 
             let legacy_aui = !res.info.use_attach_ui_fix.unwrap_or_default();
-            let unit_h = if legacy_aui { ui.text("0").measure_using(&PGR_FONT).h } else { 0. };
+            let unit_h = if legacy_aui && (chart.has_attach_ui(UIElement::ComboNumber) || chart.has_attach_ui(UIElement::Combo)) {
+                ui.text("0").measure_using(&PGR_FONT).h
+            } else {
+                0.
+            };
 
             // score
             let h = 0.07;
             let score_top = top + eps * 2.2 - (1. - p) * 0.4;
             let score_right = 1. - margin;
-            let score = self.hud_text.score(self.judge.score()).to_owned();
-            let accuracy = res
-                .config
-                .show_acc
-                .then(|| self.hud_text.accuracy(self.judge.real_time_accuracy()).to_owned());
-            let scale_point = legacy_aui.then(|| {
-                let ct = ui.text(&score).size(0.8).measure_using(&PGR_FONT).center();
+            let acc_val = res.config.show_acc.then(|| judge.real_time_accuracy());
+            let (score, accuracy) = hud_text.score_and_accuracy(judge.score(), acc_val);
+            let scale_point = (legacy_aui && chart.has_attach_ui(UIElement::Score)).then(|| {
+                let ct = ui.text(score).size(0.8).measure_using(&PGR_FONT).center();
                 (score_right - ct.x, score_top + ct.y)
             });
-            self.chart
-                .with_element(ui, res, UIElement::Score, scale_point, (score_right, score_top), |ui, c| {
-                    ui.text(&score)
-                        .pos(score_right, score_top)
+            chart.with_element(ui, res, UIElement::Score, scale_point, (score_right, score_top), |ui, c| {
+                ui.text(score)
+                    .pos(score_right, score_top)
+                    .anchor(1., 0.)
+                    .size(0.8)
+                    .color(c)
+                    .draw_using(&PGR_FONT);
+                if let Some(accuracy) = accuracy {
+                    ui.text(accuracy)
+                        .pos(1. - margin, score_top + h)
                         .anchor(1., 0.)
-                        .size(0.8)
-                        .color(c)
+                        .size(0.4)
+                        .color(Color { a: c.a * 0.7, ..c })
                         .draw_using(&PGR_FONT);
-                    if let Some(accuracy) = &accuracy {
-                        ui.text(accuracy)
-                            .pos(1. - margin, score_top + h)
-                            .anchor(1., 0.)
-                            .size(0.4)
-                            .color(Color { a: c.a * 0.7, ..c })
-                            .draw_using(&PGR_FONT);
-                    }
-                });
+                }
+            });
 
-            self.chart.with_element(
+            chart.with_element(
                 ui,
                 res,
                 UIElement::Pause,
@@ -751,31 +752,28 @@ impl GameScene {
                     ui.fill_rect(r, c);
                 },
             );
-            let combo_value = self.judge.combo();
+            let combo_value = judge.combo();
             if combo_value >= 3 {
-                let combo = self.hud_text.combo(combo_value).to_owned();
+                let combo = hud_text.combo(combo_value);
                 if legacy_aui {
                     let combo_top = top + eps * 2. - (1. - p) * 0.4;
-                    let btm = self
-                        .chart
-                        .with_element(ui, res, UIElement::ComboNumber, None, (0., combo_top + unit_h / 2.), |ui, c| {
-                            ui.text(&combo).pos(0., combo_top).anchor(0.5, 0.).color(c).draw_using(&PGR_FONT).bottom()
-                        });
+                    let btm = chart.with_element(ui, res, UIElement::ComboNumber, None, (0., combo_top + unit_h / 2.), |ui, c| {
+                        ui.text(combo).pos(0., combo_top).anchor(0.5, 0.).color(c).draw_using(&PGR_FONT).bottom()
+                    });
                     let combo_top = btm + 0.01;
-                    self.chart
-                        .with_element(ui, res, UIElement::Combo, None, (0., combo_top + unit_h * 0.2), |ui, c| {
-                            ui.text(if res.config.autoplay() { "AUTOPLAY" } else { "COMBO" })
-                                .pos(0., combo_top)
-                                .anchor(0.5, 0.)
-                                .size(0.4)
-                                .color(c)
-                                .draw_using(&PGR_FONT);
-                        });
+                    chart.with_element(ui, res, UIElement::Combo, None, (0., combo_top + unit_h * 0.2), |ui, c| {
+                        ui.text(if res.config.autoplay() { "AUTOPLAY" } else { "COMBO" })
+                            .pos(0., combo_top)
+                            .anchor(0.5, 0.)
+                            .size(0.4)
+                            .color(c)
+                            .draw_using(&PGR_FONT);
+                    });
                 } else {
-                    let ct = ui.text(&combo).size(1.0).measure().center();
+                    let ct = ui.text(combo).size(1.0).measure().center();
                     let combo_y = top + eps * 2. - (1. - p) * 0.4 + ct.y;
-                    let btm = self.chart.with_element(ui, res, UIElement::ComboNumber, None, (0., combo_y), |ui, c| {
-                        ui.text(&combo)
+                    let btm = chart.with_element(ui, res, UIElement::ComboNumber, None, (0., combo_y), |ui, c| {
+                        ui.text(combo)
                             .pos(0., combo_y)
                             .anchor(0.5, 0.5)
                             .size(1.0)
@@ -785,7 +783,7 @@ impl GameScene {
                     });
                     let ct = ui.text("COMBO").size(0.4).measure().center();
                     let combo_top = btm + 0.01 + ct.y;
-                    self.chart.with_element(ui, res, UIElement::Combo, None, (0., combo_top), |ui, c| {
+                    chart.with_element(ui, res, UIElement::Combo, None, (0., combo_top), |ui, c| {
                         ui.text(if res.config.autoplay() { "AUTOPLAY" } else { "COMBO" })
                             .pos(0., combo_top)
                             .anchor(0.5, 0.5)
@@ -799,11 +797,11 @@ impl GameScene {
             ui.text("").draw_using(&PGR_FONT);
             let lf = -1. + margin;
             let bt = -top - eps * 2.8 + (1. - p) * 0.4;
-            let scale_point = legacy_aui.then(|| {
+            let scale_point = (legacy_aui && chart.has_attach_ui(UIElement::Name)).then(|| {
                 let ct = ui.text(&res.info.name).size(0.5).measure().center();
                 (lf + ct.x, bt - ct.y)
             });
-            self.chart.with_element(ui, res, UIElement::Name, scale_point, (lf, bt), |ui, c| {
+            chart.with_element(ui, res, UIElement::Name, scale_point, (lf, bt), |ui, c| {
                 ui.text(&res.info.name)
                     .pos(lf, bt)
                     .anchor(0., 1.)
@@ -813,22 +811,21 @@ impl GameScene {
                     .draw();
             });
 
-            let scale_point = legacy_aui.then(|| {
+            let scale_point = (legacy_aui && chart.has_attach_ui(UIElement::Level)).then(|| {
                 let ct = ui.text(&res.info.level).size(0.5).measure().center();
                 (-lf - ct.x, bt - ct.y)
             });
-            self.chart.with_element(ui, res, UIElement::Level, scale_point, (-lf, bt), |ui, c| {
+            chart.with_element(ui, res, UIElement::Level, scale_point, (-lf, bt), |ui, c| {
                 ui.text(&res.info.level).pos(-lf, bt).anchor(1., 1.).size(0.5).color(c).draw();
             });
 
             let hw = 0.003;
             let height = eps * 1.0;
             let dest = (2. * res.time / res.track_length).clamp(0., 2.) as f32;
-            self.chart
-                .with_element(ui, res, UIElement::Bar, Some((-1., top + height / 2.)), (-1., top + height / 2.), |ui, color| {
-                    ui.fill_rect(Rect::new(-1., top, dest, height), semi_white(0.6));
-                    ui.fill_rect(Rect::new(-1. + dest - hw, top, hw * 2., height), WHITE);
-                });
+            chart.with_element(ui, res, UIElement::Bar, Some((-1., top + height / 2.)), (-1., top + height / 2.), |ui, color| {
+                ui.fill_rect(Rect::new(-1., top, dest, height), semi_white(0.6));
+                ui.fill_rect(Rect::new(-1. + dest - hw, top, hw * 2., height), WHITE);
+            });
         });
         Ok(())
     }
@@ -1443,16 +1440,18 @@ impl Scene for GameScene {
         }
 
         let msaa = self.res.config.sample_count > 1;
+        let any_effect_active = !self.res.no_effect && (self.chart.has_active_effects() || self.effects.iter().any(Effect::is_active));
+        let use_chart_target = msaa || self.fxaa.is_some() || any_effect_active;
 
-        let chart_onto = self
-            .res
-            .chart_target
-            .as_ref()
-            .map(|it| if msaa { it.input() } else { it.output() })
-            .or(self.res.camera.render_target);
-        self.render_background(ui, asp, chart_onto);
+        let chart_onto = if use_chart_target {
+            self.res.chart_target.as_ref().map(|it| if msaa { it.input() } else { it.output() })
+        } else {
+            None
+        }
+        .or(self.res.camera.render_target);
+        self.render_background(ui, asp, chart_onto, use_chart_target);
 
-        let chart_target_vp = if self.res.chart_target.is_some() {
+        let chart_target_vp = if use_chart_target && self.res.chart_target.is_some() {
             let vp = self.res.camera.viewport.unwrap();
             let vp = (vp.0 - ui.viewport.0, vp.1 - ui.viewport.1, vp.2, vp.3);
             self.res.chart_target.as_ref().map(|target| target.map_viewport(vp))
@@ -1470,34 +1469,34 @@ impl Scene for GameScene {
 
         self.chart.render(ui, &mut self.res, &mut self.bad_notes);
 
-        if let (Some(chart), Some(effect)) = (self.res.chart_target.as_ref(), self.res.effect_target.as_ref()) {
-            self.gl.flush();
-            Self::copy_ms_target(chart, effect);
-        }
-
-        if !self.res.no_effect {
+        if any_effect_active {
+            if let (Some(chart), Some(effect)) = (self.res.chart_target.as_ref(), self.res.effect_target.as_ref()) {
+                self.gl.flush();
+                Self::copy_ms_target(chart, effect);
+            }
             if let Some(target) = self.res.effect_target.as_ref().or(self.res.chart_target.as_ref()) {
                 self.bind_target(ui, target);
             }
             self.chart.render_effects(&mut self.res);
-        }
-
-        if !self.res.no_effect && !self.effects.is_empty() {
-            push_camera_state();
-            set_camera(&Camera2D {
-                zoom: vec2(1., asp),
-                ..Default::default()
-            });
-            for e in &self.effects {
-                e.render(&mut self.res);
+            if !self.effects.is_empty() {
+                push_camera_state();
+                set_camera(&Camera2D {
+                    zoom: vec2(1., asp),
+                    ..Default::default()
+                });
+                for e in &self.effects {
+                    e.render(&mut self.res);
+                }
+                pop_camera_state();
             }
-            pop_camera_state();
         }
 
         if self.fxaa.is_some() {
-            if let (Some(chart), Some(effect)) = (self.res.chart_target.as_ref(), self.res.effect_target.as_ref()) {
-                self.gl.flush();
-                Self::copy_ms_target(effect, chart);
+            if any_effect_active {
+                if let (Some(chart), Some(effect)) = (self.res.chart_target.as_ref(), self.res.effect_target.as_ref()) {
+                    self.gl.flush();
+                    Self::copy_ms_target(effect, chart);
+                }
             }
             if let Some(target) = self.res.chart_target.as_ref() {
                 self.bind_target(ui, target);
@@ -1519,8 +1518,8 @@ impl Scene for GameScene {
             }
         }
 
-        if msaa || !self.res.no_effect || self.fxaa.is_some() {
-            self.blit_chart_target(ui, asp);
+        if use_chart_target {
+            self.blit_chart_target(ui, asp, any_effect_active && self.fxaa.is_none());
         }
 
         self.gl.quad_gl.render_pass(self.res.camera.render_target.map(|it| it.render_pass));

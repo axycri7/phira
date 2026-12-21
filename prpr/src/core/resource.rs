@@ -293,10 +293,20 @@ impl ResourcePack {
 const HIT_FX_MAX_PER_POS: usize = 4;
 const HIT_FX_POS_BINS: f32 = 50.;
 
-#[derive(Default)]
 struct HitFxSlots {
     time: f32,
+    last_pruned: f32,
     active: Vec<((i16, i16), f32)>,
+}
+
+impl Default for HitFxSlots {
+    fn default() -> Self {
+        Self {
+            time: 0.,
+            last_pruned: f32::NAN,
+            active: Vec::new(),
+        }
+    }
 }
 
 impl HitFxSlots {
@@ -308,11 +318,15 @@ impl HitFxSlots {
         self.time += dt;
         let now = self.time;
         self.active.retain(|(_, expire)| *expire > now);
+        self.last_pruned = now;
     }
 
     fn try_occupy(&mut self, pt: Vec2, lifetime: f32) -> bool {
         let now = self.time;
-        self.active.retain(|(_, expire)| *expire > now);
+        if self.last_pruned != now {
+            self.active.retain(|(_, expire)| *expire > now);
+            self.last_pruned = now;
+        }
         let key = Self::key(pt);
         if self.active.iter().filter(|(pos, _)| *pos == key).count() >= HIT_FX_MAX_PER_POS {
             return false;

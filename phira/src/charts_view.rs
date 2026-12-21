@@ -19,6 +19,7 @@ use prpr::{
     ui::{button_hit, button_hit_large, DRectButton, LongTouchState, Scroll, Ui},
 };
 use std::{
+    borrow::Cow,
     ops::Range,
     path::Path,
     sync::{
@@ -539,11 +540,11 @@ impl ChartsView {
                                     ui.fill_path(&path, (semi_black(0.4 * c.a), (0., 0.), semi_black(0.8 * c.a), (0., ch)));
 
                                     let info = &chart.info;
-                                    let mut level = info.level.clone();
-                                    if !level.contains("Lv.") {
-                                        use std::fmt::Write;
-                                        write!(&mut level, " Lv.{}", info.difficulty as i32).unwrap();
-                                    }
+                                    let level: Cow<'_, str> = if info.level.contains("Lv.") {
+                                        Cow::Borrowed(&info.level)
+                                    } else {
+                                        Cow::Owned(format!("{} Lv.{}", info.level, info.difficulty as i32))
+                                    };
                                     let mut t = ui
                                         .text(level)
                                         .pos(r.right() - 0.016, r.y + 0.016)
@@ -568,7 +569,8 @@ impl ChartsView {
                                         .color(c)
                                         .draw();
                                     if let Some(symbol) = item.symbol {
-                                        ui.text(symbol.to_string())
+                                        let mut buf = [0u8; 4];
+                                        ui.text(symbol.encode_utf8(&mut buf))
                                             .pos(r.x + 0.01, r.y + 0.01)
                                             .size(0.8 * r.w / cw)
                                             .color(c)

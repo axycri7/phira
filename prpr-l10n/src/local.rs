@@ -16,7 +16,7 @@ impl L10nLocal {
     pub fn new(bundles: &'static L10nBundles) -> Self {
         Self {
             bundles,
-            cache: LruCache::new(16.try_into().unwrap()),
+            cache: LruCache::new(64.try_into().unwrap()),
             generation: 0,
         }
     }

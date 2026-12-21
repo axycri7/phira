@@ -13,7 +13,7 @@ use miniquad::{EventHandler, MouseButton};
 use once_cell::sync::Lazy;
 use sasa::{PlaySfxParams, Sfx};
 use serde::Serialize;
-use std::{cell::RefCell, collections::HashMap, mem, num::FpCategory};
+use std::{cell::RefCell, collections::HashMap, mem};
 use tracing::debug;
 
 pub const FLICK_SPEED_THRESHOLD: f32 = 0.8;
@@ -288,10 +288,46 @@ struct TouchStatus {
     keys_down: u32,
 }
 
+#[derive(Default)]
+struct JudgeScratch {
+    touches_map: HashMap<u64, Touch>,
+    events: Vec<Touch>,
+    touches: Vec<Touch>,
+    pos_flat: Vec<Option<Point>>,
+    judgements: Vec<(Judgement, usize, u32, Option<f64>)>,
+}
+
+impl JudgeScratch {
+    fn clear(&mut self) {
+        self.touches_map.clear();
+        self.events.clear();
+        self.touches.clear();
+        self.pos_flat.clear();
+        self.judgements.clear();
+    }
+}
+
+struct ScratchGuard(JudgeScratch);
+
+impl ScratchGuard {
+    fn take() -> Self {
+        let mut scratch = JUDGE_SCRATCH.with(|it| mem::take(&mut *it.borrow_mut()));
+        scratch.clear();
+        Self(scratch)
+    }
+}
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        JUDGE_SCRATCH.with(|it| *it.borrow_mut() = mem::take(&mut self.0));
+    }
+}
+
 static SUBSCRIBER_ID: Lazy<usize> = Lazy::new(register_input_subscriber);
 thread_local! {
     static TOUCHES: RefCell<TouchStatus> = RefCell::default();
     static WHEEL: RefCell<(f32, f32)> = RefCell::default();
+    static JUDGE_SCRATCH: RefCell<JudgeScratch> = RefCell::default();
 }
 
 pub fn take_wheel() -> (f32, f32) {
@@ -427,14 +463,15 @@ impl Judge {
         let uptime = get_uptime();
 
         let t = res.time;
-        // TODO optimize
-        let mut touches: HashMap<u64, Touch> = {
-            let mut touches = touches();
+        let mut scratch_guard = ScratchGuard::take();
+        let scratch = &mut scratch_guard.0;
+        {
+            let mut raw_touches = touches();
             let btn = MouseButton::Left;
             let id = button_to_id(btn);
             if is_mouse_button_pressed(btn) {
                 let p = mouse_position();
-                touches.push(Touch {
+                raw_touches.push(Touch {
                     id,
                     phase: TouchPhase::Started,
                     position: vec2(p.0, p.1),
@@ -442,7 +479,7 @@ impl Judge {
                 });
             } else if is_mouse_button_down(btn) {
                 let p = mouse_position();
-                touches.push(Touch {
+                raw_touches.push(Touch {
                     id,
                     phase: TouchPhase::Moved,
                     position: vec2(p.0, p.1),
@@ -450,7 +487,7 @@ impl Judge {
                 });
             } else if is_mouse_button_released(btn) {
                 let p = mouse_position();
-                touches.push(Touch {
+                raw_touches.push(Touch {
                     id,
                     phase: TouchPhase::Ended,
                     position: vec2(p.0, p.1),
@@ -458,21 +495,18 @@ impl Judge {
                 });
             }
             let tr = Self::touch_transform(res.config.flip_x());
-            touches
-                .into_iter()
-                .map(|mut it| {
-                    tr(&mut it);
-                    (it.id, it)
-                })
-                .collect()
-        };
-        let (events, keys_down, key_delta) = TOUCHES.with(|it| {
+            for mut it in raw_touches {
+                tr(&mut it);
+                scratch.touches_map.insert(it.id, it);
+            }
+        }
+        let (keys_down, key_delta) = TOUCHES.with(|it| {
             let guard = it.borrow();
-            let events = guard.touches.clone();
+            scratch.events.extend_from_slice(&guard.touches);
             if res.config.use_keyboard {
-                (events, guard.keys_down, guard.key_delta)
+                (guard.keys_down, guard.key_delta)
             } else {
-                (events, 0, 0)
+                (0, 0)
             }
         });
         self.key_down_count = self.key_down_count.saturating_add_signed(key_delta);
@@ -480,14 +514,14 @@ impl Judge {
             fn to_local(Vec2 { x, y }: Vec2) -> Point {
                 Point::new(x / screen_width() * 2. - 1., y / screen_height() * 2. - 1.)
             }
-            let delta = (t / spd - self.last_time) / (events.len() + 1) as f64;
+            let delta = (t / spd - self.last_time) / (scratch.events.len() + 1) as f64;
             let mut t = self.last_time;
             for Touch {
                 id,
                 phase,
                 position: p,
                 time,
-            } in events.into_iter()
+            } in scratch.events.drain(..)
             {
                 t += delta;
                 let t = t as f32;
@@ -495,7 +529,8 @@ impl Judge {
                 match phase {
                     TouchPhase::Started => {
                         self.trackers.insert(id, FlickTracker::new(res.dpi, t, p));
-                        touches
+                        scratch
+                            .touches_map
                             .entry(id)
                             .or_insert_with(|| Touch {
                                 id,
@@ -516,45 +551,39 @@ impl Judge {
                 }
             }
         }
-        let touches: Vec<Touch> = touches
-            .into_values()
-            .map(|mut it| {
-                it.time = if it.time.is_infinite() {
-                    f64::NEG_INFINITY
-                } else {
-                    t - (uptime - it.time) * spd
-                };
-                it
-            })
-            .collect();
-        // pos[line][touch]
-        let mut pos = Vec::<Vec<Option<Point>>>::with_capacity(chart.lines.len());
+        scratch.touches.extend(scratch.touches_map.drain().map(|(_, mut it)| {
+            it.time = if it.time.is_infinite() {
+                f64::NEG_INFINITY
+            } else {
+                t - (uptime - it.time) * spd
+            };
+            it
+        }));
         for line in &mut chart.lines {
             line.object.set_time(t);
+            line.height.set_time(t);
         }
         chart.prepare_frame_cache(res);
-        let inverse_transforms = {
+        // pos_flat[line * n_touches + touch]
+        let n_touches = scratch.touches.len();
+        if n_touches > 0 {
+            scratch.pos_flat.resize(chart.lines.len() * n_touches, None);
             let cache = chart.frame_cache.borrow();
-            cache.transforms.iter().map(|it| it.try_inverse().unwrap()).collect::<Vec<_>>()
-        };
-        for inv in inverse_transforms {
-            pos.push(
-                touches
-                    .iter()
-                    .map(|touch| {
-                        let p = touch.position;
-                        let p = inv.transform_point(&Point::new(p.x, -p.y));
-                        fn ok(f: f32) -> bool {
-                            matches!(f.classify(), FpCategory::Zero | FpCategory::Subnormal | FpCategory::Normal)
-                        }
-                        if ok(p.x) && ok(p.y) {
-                            Some(p)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect(),
-            );
+            for (line_id, (idx, st)) in self.notes.iter().enumerate() {
+                if *st >= idx.len() {
+                    continue;
+                }
+                let tr = &cache.transforms[line_id];
+                let row = &mut scratch.pos_flat[line_id * n_touches..(line_id + 1) * n_touches];
+                for (dst, touch) in row.iter_mut().zip(scratch.touches.iter()) {
+                    let dx = touch.position.x - tr.m13;
+                    let dy = -touch.position.y - tr.m23;
+                    let p = Point::new(tr.m11 * dx + tr.m21 * dy, tr.m12 * dx + tr.m22 * dy);
+                    if p.x.is_finite() && p.y.is_finite() {
+                        *dst = Some(p);
+                    }
+                }
+            }
         }
         let time_of = |touch: &Touch| {
             if touch.time.is_infinite() {
@@ -563,98 +592,100 @@ impl Judge {
                 touch.time
             }
         };
-        let mut judgements = Vec::new();
+        let judgements = &mut scratch.judgements;
         // clicks & flicks
-        for (id, touch) in touches.iter().enumerate() {
-            let click = touch.phase == TouchPhase::Started;
-            let flick =
-                matches!(touch.phase, TouchPhase::Moved | TouchPhase::Stationary) && self.trackers.get_mut(&touch.id).is_some_and(|it| it.flicked);
-            if !(click || flick) {
-                continue;
-            }
-            let t = time_of(touch);
-            let mut closest = (None, X_DIFF_MAX, LIMIT_BAD, LIMIT_BAD + (X_DIFF_MAX / NOTE_WIDTH_RATIO_BASE - 1.).max(0.) * DIST_FACTOR);
-            for (line_id, ((line, pos), (idx, st))) in chart.lines.iter_mut().zip(pos.iter()).zip(self.notes.iter_mut()).enumerate() {
-                let Some(pos) = pos[id] else {
+        if n_touches > 0 {
+            for (id, touch) in scratch.touches.iter().enumerate() {
+                let click = touch.phase == TouchPhase::Started;
+                let flick = matches!(touch.phase, TouchPhase::Moved | TouchPhase::Stationary)
+                    && self.trackers.get_mut(&touch.id).is_some_and(|it| it.flicked);
+                if !(click || flick) {
                     continue;
-                };
-                for id in &idx[*st..] {
-                    let note = &mut line.notes[*id as usize];
-                    if !matches!(note.judge, JudgeStatus::NotJudged | JudgeStatus::PreJudge) {
+                }
+                let t = time_of(touch);
+                let mut closest = (None, X_DIFF_MAX, LIMIT_BAD, LIMIT_BAD + (X_DIFF_MAX / NOTE_WIDTH_RATIO_BASE - 1.).max(0.) * DIST_FACTOR);
+                for (line_id, (line, (idx, st))) in chart.lines.iter_mut().zip(self.notes.iter_mut()).enumerate() {
+                    let Some(pos) = scratch.pos_flat[line_id * n_touches + id] else {
                         continue;
-                    }
-                    if !click && matches!(note.kind, NoteKind::Click | NoteKind::Hold { .. }) {
-                        continue;
-                    }
-                    let dt = (note.time - t) / spd;
-                    if dt >= closest.3 {
-                        break;
-                    }
-                    let dt = if dt < 0. { (dt + EARLY_OFFSET).min(0.).abs() } else { dt };
-                    let x = &mut note.object.translation.0;
-                    x.set_time(t);
-                    let dist = (x.now() - pos.x).abs() as f64 / note.judge_area as f64;
-                    if dist > X_DIFF_MAX {
-                        continue;
-                    }
-                    if dt
-                        > if matches!(note.kind, NoteKind::Click) {
-                            LIMIT_BAD - LIMIT_PERFECT * (dist - 0.9).max(0.)
-                        } else {
-                            LIMIT_GOOD
-                        }
-                    {
-                        continue;
-                    }
-                    let dt = if matches!(note.kind, NoteKind::Flick | NoteKind::Drag) {
-                        dt + LIMIT_GOOD
-                    } else {
-                        dt
                     };
-                    let key = dt + (dist / NOTE_WIDTH_RATIO_BASE - 1.).max(0.) * DIST_FACTOR;
-                    if key < closest.3 {
-                        closest = (Some((line_id, *id)), dist, dt, key);
-                    }
-                }
-            }
-            if let (Some((line_id, id)), _, dt, _) = closest {
-                let line = &mut chart.lines[line_id];
-                if matches!(line.notes[id as usize].kind, NoteKind::Drag) {
-                    debug!("reject by drag");
-                    continue;
-                }
-                if click {
-                    // click & hold
-                    let note = &mut line.notes[id as usize];
-                    if matches!(note.kind, NoteKind::Flick) {
-                        continue; // to next loop
-                    }
-                    if dt <= LIMIT_GOOD || matches!(note.kind, NoteKind::Hold { .. }) {
-                        match note.kind {
-                            NoteKind::Click => {
-                                note.judge = JudgeStatus::Judged;
-                                judgements.push((if dt <= LIMIT_PERFECT { Judgement::Perfect } else { Judgement::Good }, line_id, id, Some(t)));
+                    for id in &idx[*st..] {
+                        let note = &mut line.notes[*id as usize];
+                        if !matches!(note.judge, JudgeStatus::NotJudged | JudgeStatus::PreJudge) {
+                            continue;
+                        }
+                        if !click && matches!(note.kind, NoteKind::Click | NoteKind::Hold { .. }) {
+                            continue;
+                        }
+                        let dt = (note.time - t) / spd;
+                        if dt >= closest.3 {
+                            break;
+                        }
+                        let dt = if dt < 0. { (dt + EARLY_OFFSET).min(0.).abs() } else { dt };
+                        let x = &mut note.object.translation.0;
+                        x.set_time(t);
+                        let dist = (x.now() - pos.x).abs() as f64 / note.judge_area as f64;
+                        if dist > X_DIFF_MAX {
+                            continue;
+                        }
+                        if dt
+                            > if matches!(note.kind, NoteKind::Click) {
+                                LIMIT_BAD - LIMIT_PERFECT * (dist - 0.9).max(0.)
+                            } else {
+                                LIMIT_GOOD
                             }
-                            NoteKind::Hold { .. } => {
-                                note.hitsound.play(res);
-                                self.judgements.borrow_mut().push((t, line_id as _, id, Err(dt <= LIMIT_PERFECT)));
-                                note.judge = JudgeStatus::Hold(dt <= LIMIT_PERFECT, t, t, false, f64::INFINITY);
-                            }
-                            _ => unreachable!(),
+                        {
+                            continue;
+                        }
+                        let dt = if matches!(note.kind, NoteKind::Flick | NoteKind::Drag) {
+                            dt + LIMIT_GOOD
+                        } else {
+                            dt
                         };
-                    } else {
-                        // prevent extra judgements
-                        if matches!(note.judge, JudgeStatus::NotJudged) {
-                            // keep the note after bad judgement
-                            line.notes[id as usize].judge = JudgeStatus::PreJudge;
-                            judgements.push((Judgement::Bad, line_id, id, None));
+                        let key = dt + (dist / NOTE_WIDTH_RATIO_BASE - 1.).max(0.) * DIST_FACTOR;
+                        if key < closest.3 {
+                            closest = (Some((line_id, *id)), dist, dt, key);
                         }
                     }
-                } else {
-                    // flick
-                    line.notes[id as usize].judge = JudgeStatus::PreJudge;
-                    if let Some(tracker) = self.trackers.get_mut(&touch.id) {
-                        tracker.flicked = false;
+                }
+                if let (Some((line_id, id)), _, dt, _) = closest {
+                    let line = &mut chart.lines[line_id];
+                    if matches!(line.notes[id as usize].kind, NoteKind::Drag) {
+                        debug!("reject by drag");
+                        continue;
+                    }
+                    if click {
+                        // click & hold
+                        let note = &mut line.notes[id as usize];
+                        if matches!(note.kind, NoteKind::Flick) {
+                            continue; // to next loop
+                        }
+                        if dt <= LIMIT_GOOD || matches!(note.kind, NoteKind::Hold { .. }) {
+                            match note.kind {
+                                NoteKind::Click => {
+                                    note.judge = JudgeStatus::Judged;
+                                    judgements.push((if dt <= LIMIT_PERFECT { Judgement::Perfect } else { Judgement::Good }, line_id, id, Some(t)));
+                                }
+                                NoteKind::Hold { .. } => {
+                                    note.hitsound.play(res);
+                                    self.judgements.borrow_mut().push((t, line_id as _, id, Err(dt <= LIMIT_PERFECT)));
+                                    note.judge = JudgeStatus::Hold(dt <= LIMIT_PERFECT, t, t, false, f64::INFINITY);
+                                }
+                                _ => unreachable!(),
+                            };
+                        } else {
+                            // prevent extra judgements
+                            if matches!(note.judge, JudgeStatus::NotJudged) {
+                                // keep the note after bad judgement
+                                line.notes[id as usize].judge = JudgeStatus::PreJudge;
+                                judgements.push((Judgement::Bad, line_id, id, None));
+                            }
+                        }
+                    } else {
+                        // flick
+                        line.notes[id as usize].judge = JudgeStatus::PreJudge;
+                        if let Some(tracker) = self.trackers.get_mut(&touch.id) {
+                            tracker.flicked = false;
+                        }
                     }
                 }
             }
@@ -709,8 +740,12 @@ impl Judge {
                 break;
             }
         }
-        for (line_id, ((line, pos), (idx, st))) in chart.lines.iter_mut().zip(pos.iter()).zip(self.notes.iter()).enumerate() {
-            line.object.set_time(t);
+        for (line_id, (line, (idx, st))) in chart.lines.iter_mut().zip(self.notes.iter()).enumerate() {
+            let pos = if n_touches > 0 {
+                &scratch.pos_flat[line_id * n_touches..(line_id + 1) * n_touches]
+            } else {
+                &[]
+            };
             for id in &idx[*st..] {
                 let note = &mut line.notes[*id as usize];
                 if let NoteKind::Hold { end_time, .. } = &note.kind {
@@ -773,7 +808,6 @@ impl Judge {
         }
         // process pre-judge
         for (line_id, (line, (idx, st))) in chart.lines.iter_mut().zip(self.notes.iter()).enumerate() {
-            line.object.set_time(t);
             for id in &idx[*st..] {
                 let note = &mut line.notes[*id as usize];
                 if let JudgeStatus::Hold(perfect, .., diff, true, _) = note.judge {
@@ -787,11 +821,10 @@ impl Judge {
                 }
                 // TODO adjust
                 let ghost_t = t + LIMIT_GOOD;
-                if matches!(note.kind, NoteKind::Click) {
-                    if ghost_t < note.time {
-                        break;
-                    }
-                } else if t < note.time {
+                if ghost_t < note.time {
+                    break;
+                }
+                if !matches!(note.kind, NoteKind::Click) && t < note.time {
                     continue;
                 }
                 if matches!(note.judge, JudgeStatus::PreJudge) {
@@ -807,7 +840,7 @@ impl Judge {
                 }
             }
         }
-        for (judgement, line_id, id, diff) in judgements {
+        for (judgement, line_id, id, diff) in judgements.drain(..) {
             let line = &mut chart.lines[line_id];
             let note = &mut line.notes[id as usize];
             line.object.set_time(t);
@@ -921,10 +954,13 @@ impl Judge {
                 *st += 1;
             }
         }
-        for line in &mut chart.lines {
-            line.object.set_time(t);
+        if !judgements.is_empty() {
+            for line in &mut chart.lines {
+                line.object.set_time(t);
+                line.height.set_time(t);
+            }
+            chart.prepare_frame_cache(res);
         }
-        chart.prepare_frame_cache(res);
         for (line_id, id) in judgements.into_iter() {
             self.commit(t, Judgement::Perfect, line_id as _, id, 0.);
             let (note_transform, note_hitsound) = {

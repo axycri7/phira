@@ -661,6 +661,16 @@ impl<'a> From<(f32, &'a mut bool)> for InputParams<'a> {
     }
 }
 
+struct UiTessPool {
+    vertex_buffers: VertexBuffers<Vertex, u16>,
+    fill_tess: FillTessellator,
+    stroke_tess: StrokeTessellator,
+}
+
+thread_local! {
+    static UI_TESS_POOL: RefCell<Option<UiTessPool>> = const { RefCell::new(None) };
+}
+
 pub struct Ui<'a> {
     pub top: f32,
     pub viewport: (i32, i32, i32, i32),
@@ -672,13 +682,21 @@ pub struct Ui<'a> {
     scissor: Option<(i32, i32, i32, i32)>,
     touches: Option<Vec<Touch>>,
 
-    vertex_buffers: VertexBuffers<Vertex, u16>,
-    fill_tess: FillTessellator,
+    tess: Option<UiTessPool>,
     fill_options: FillOptions,
-    stroke_tess: StrokeTessellator,
     pub stroke_options: StrokeOptions,
 
     pub alpha: f32,
+}
+
+impl Drop for Ui<'_> {
+    fn drop(&mut self) {
+        if let Some(mut pool) = self.tess.take() {
+            pool.vertex_buffers.vertices.clear();
+            pool.vertex_buffers.indices.clear();
+            UI_TESS_POOL.with(|it| *it.borrow_mut() = Some(pool));
+        }
+    }
 }
 
 impl<'a> Ui<'a> {
@@ -689,6 +707,11 @@ impl<'a> Ui<'a> {
             color: None,
         });
         let viewport = viewport.unwrap_or_else(|| (0, 0, screen_width() as i32, screen_height() as i32));
+        let tess = UI_TESS_POOL.with(|it| it.borrow_mut().take()).unwrap_or_else(|| UiTessPool {
+            vertex_buffers: VertexBuffers::new(),
+            fill_tess: FillTessellator::new(),
+            stroke_tess: StrokeTessellator::new(),
+        });
         Self {
             top: viewport.3 as f32 / viewport.2 as f32,
             viewport,
@@ -700,10 +723,8 @@ impl<'a> Ui<'a> {
             scissor: None,
             touches: None,
 
-            vertex_buffers: VertexBuffers::new(),
-            fill_tess: FillTessellator::new(),
+            tess: Some(tess),
             fill_options: FillOptions::default(),
-            stroke_tess: StrokeTessellator::new(),
             stroke_options: StrokeOptions::default(),
 
             alpha: 1.,
@@ -734,14 +755,17 @@ impl<'a> Ui<'a> {
     }
 
     pub fn fill_rect(&mut self, rect: Rect, shading: impl IntoShading) {
-        let mut b = self.builder(shading);
-        b.add(rect.x, rect.y);
-        b.add(rect.x + rect.w, rect.y);
-        b.add(rect.x, rect.y + rect.h);
-        b.add(rect.x + rect.w, rect.y + rect.h);
-        b.triangle(0, 1, 2);
-        b.triangle(1, 2, 3);
-        b.commit();
+        let shading = shading.into_shading();
+        let vertices = [
+            shading.new_vertex(&self.transform, &Point::new(rect.x, rect.y), self.alpha),
+            shading.new_vertex(&self.transform, &Point::new(rect.x + rect.w, rect.y), self.alpha),
+            shading.new_vertex(&self.transform, &Point::new(rect.x, rect.y + rect.h), self.alpha),
+            shading.new_vertex(&self.transform, &Point::new(rect.x + rect.w, rect.y + rect.h), self.alpha),
+        ];
+        let gl = unsafe { get_internal_gl() }.quad_gl;
+        gl.texture(shading.texture());
+        gl.draw_mode(DrawMode::Triangles);
+        gl.geometry(&vertices, &[0, 1, 2, 1, 2, 3]);
     }
 
     fn set_tolerance(&mut self) {
@@ -760,16 +784,18 @@ impl<'a> Ui<'a> {
 
     pub fn fill_path(&mut self, path: impl IntoIterator<Item = PathEvent>, shading: impl IntoShading) {
         self.draw_lyon(shading.into_shading(), |this, shaded| {
-            this.fill_tess
-                .tessellate(path, &this.fill_options, &mut BuffersBuilder::new(&mut this.vertex_buffers, shaded))
+            let pool = this.tess.as_mut().unwrap();
+            pool.fill_tess
+                .tessellate(path, &this.fill_options, &mut BuffersBuilder::new(&mut pool.vertex_buffers, shaded))
                 .unwrap();
         });
     }
 
     pub fn fill_circle(&mut self, x: f32, y: f32, radius: f32, shading: impl IntoShading) {
         self.draw_lyon(shading.into_shading(), |this, shaded| {
-            this.fill_tess
-                .tessellate_circle(lm::point(x, y), radius, &this.fill_options, &mut BuffersBuilder::new(&mut this.vertex_buffers, shaded))
+            let pool = this.tess.as_mut().unwrap();
+            pool.fill_tess
+                .tessellate_circle(lm::point(x, y), radius, &this.fill_options, &mut BuffersBuilder::new(&mut pool.vertex_buffers, shaded))
                 .unwrap();
         });
     }
@@ -777,8 +803,9 @@ impl<'a> Ui<'a> {
     pub fn stroke_circle(&mut self, x: f32, y: f32, radius: f32, width: f32, shading: impl IntoShading) {
         self.draw_lyon(shading.into_shading(), |this, shaded| {
             this.stroke_options.line_width = width;
-            this.stroke_tess
-                .tessellate_circle(lm::point(x, y), radius, &this.stroke_options, &mut BuffersBuilder::new(&mut this.vertex_buffers, shaded))
+            let pool = this.tess.as_mut().unwrap();
+            pool.stroke_tess
+                .tessellate_circle(lm::point(x, y), radius, &this.stroke_options, &mut BuffersBuilder::new(&mut pool.vertex_buffers, shaded))
                 .unwrap();
         });
     }
@@ -786,17 +813,21 @@ impl<'a> Ui<'a> {
     pub fn stroke_path(&mut self, path: &Path, width: f32, shading: impl IntoShading) {
         self.draw_lyon(shading.into_shading(), |this, shaded| {
             this.stroke_options.line_width = width;
-            this.stroke_tess
-                .tessellate_path(path, &this.stroke_options, &mut BuffersBuilder::new(&mut this.vertex_buffers, shaded))
+            let pool = this.tess.as_mut().unwrap();
+            pool.stroke_tess
+                .tessellate_path(path, &this.stroke_options, &mut BuffersBuilder::new(&mut pool.vertex_buffers, shaded))
                 .unwrap();
         });
     }
 
     fn emit_lyon(&mut self, texture: Option<Texture2D>) {
+        let pool = self.tess.as_mut().unwrap();
         let gl = unsafe { get_internal_gl() }.quad_gl;
         gl.texture(texture);
         gl.draw_mode(DrawMode::Triangles);
-        gl.geometry(&std::mem::take(&mut self.vertex_buffers.vertices), &std::mem::take(&mut self.vertex_buffers.indices));
+        gl.geometry(&pool.vertex_buffers.vertices, &pool.vertex_buffers.indices);
+        pool.vertex_buffers.vertices.clear();
+        pool.vertex_buffers.indices.clear();
     }
 
     pub fn screen_rect(&self) -> Rect {
@@ -990,7 +1021,8 @@ impl<'a> Ui<'a> {
         let text = text.into();
         STATE.with(|state| {
             let mut state = state.borrow_mut();
-            let entry = state.entry(id.to_owned()).or_default();
+            let prev = state.get(id).copied().flatten();
+            let mut entry = prev;
             self.fill_path(
                 &rect.rounded(0.01),
                 Color {
@@ -1007,7 +1039,15 @@ impl<'a> Ui<'a> {
                 .color(WHITE)
                 .no_baseline()
                 .draw();
-            self.clicked(rect, entry)
+            let clicked = self.clicked(rect, &mut entry);
+            if entry != prev {
+                if let Some(slot) = state.get_mut(id) {
+                    *slot = entry;
+                } else {
+                    state.insert(id.to_owned(), entry);
+                }
+            }
+            clicked
         })
     }
 

@@ -41,14 +41,28 @@ impl Default for ChartSettings {
 
 pub type HitSoundMap = HashMap<String, AudioClip>;
 
-#[derive(Default)]
 pub struct ChartFrameCache {
     pub time: f64,
+    pub aspect_ratio: f32,
     pub positions: Vec<Vector>,
     pub transforms: Vec<Matrix>,
     pub rotations: Vec<f32>,
     pub line_heights: Vec<f64>,
     states: Vec<u8>,
+}
+
+impl Default for ChartFrameCache {
+    fn default() -> Self {
+        Self {
+            time: f64::NAN,
+            aspect_ratio: 0.0,
+            positions: Vec::new(),
+            transforms: Vec::new(),
+            rotations: Vec::new(),
+            line_heights: Vec::new(),
+            states: Vec::new(),
+        }
+    }
 }
 
 impl ChartFrameCache {
@@ -112,14 +126,25 @@ impl Chart {
 
     pub fn prepare_frame_cache(&self, res: &Resource) {
         let mut cache = self.frame_cache.borrow_mut();
-        if cache.time == res.time && cache.positions.len() == self.lines.len() {
+        if cache.time == res.time && cache.aspect_ratio == res.aspect_ratio && cache.positions.len() == self.lines.len() {
             return;
         }
         cache.resize(self.lines.len());
         cache.time = res.time;
+        cache.aspect_ratio = res.aspect_ratio;
         for id in 0..self.lines.len() {
             prepare_line_frame_cache(id, &self.lines, res, &mut cache);
         }
+    }
+
+    #[inline]
+    pub fn has_attach_ui(&self, element: UIElement) -> bool {
+        self.attach_ui[element as usize - 1].is_some()
+    }
+
+    #[inline]
+    pub fn has_active_effects(&self) -> bool {
+        self.extra.effects.iter().any(Effect::is_active)
     }
 
     fn attached_ui_rotation(&self, id: usize, rotation_point: Vector) -> Matrix {
@@ -143,7 +168,7 @@ impl Chart {
             let line = &lines[id];
             let obj = &line.object;
             let cache = self.frame_cache.borrow();
-            let mut tr = if cache.time == res.time {
+            let mut tr = if cache.time == res.time && cache.aspect_ratio == res.aspect_ratio {
                 cache.positions.get(id).copied().unwrap_or_else(|| line.fetch_pos(res, lines))
             } else {
                 line.fetch_pos(res, lines)
@@ -202,6 +227,7 @@ impl Chart {
     }
 
     pub fn reset(&mut self) {
+        self.frame_cache.borrow_mut().time = f64::NAN;
         self.lines
             .iter_mut()
             .flat_map(|it| it.notes.iter_mut())
@@ -219,12 +245,18 @@ impl Chart {
     }
 
     pub fn update(&mut self, res: &mut Resource) {
-        for line in &mut self.lines {
-            line.object.set_time(res.time);
-            line.height.set_time(res.time);
+        let cache_ready = {
+            let cache = self.frame_cache.borrow();
+            cache.time == res.time && cache.aspect_ratio == res.aspect_ratio && cache.positions.len() == self.lines.len()
+        };
+        if !cache_ready {
+            for line in &mut self.lines {
+                line.object.set_time(res.time);
+                line.height.set_time(res.time);
+            }
+            self.frame_cache.borrow_mut().time = f64::NAN;
+            self.prepare_frame_cache(res);
         }
-        self.frame_cache.borrow_mut().time = f64::NAN;
-        self.prepare_frame_cache(res);
         let cache = self.frame_cache.borrow();
         for (id, line) in self.lines.iter_mut().enumerate() {
             line.update(res, cache.transforms[id], cache.rotations[id], cache.line_heights[id]);
@@ -301,10 +333,16 @@ impl Chart {
 
 fn compose_line_transform(parent: Option<(Vector, f32)>, own_translation: Vector, own_rotation: f32, rot_with_parent: bool) -> (Vector, f32) {
     if let Some((parent_position, parent_rotation)) = parent {
-        (
-            parent_position + Rotation2::new(parent_rotation.to_radians()) * own_translation,
-            own_rotation + if rot_with_parent { parent_rotation } else { 0. },
-        )
+        let translated = if parent_rotation == 0. {
+            parent_position + own_translation
+        } else {
+            let (s, c) = parent_rotation.to_radians().sin_cos();
+            Vector::new(
+                parent_position.x + c * own_translation.x - s * own_translation.y,
+                parent_position.y + s * own_translation.x + c * own_translation.y,
+            )
+        };
+        (translated, own_rotation + if rot_with_parent { parent_rotation } else { 0. })
     } else {
         (own_translation, own_rotation)
     }
@@ -338,7 +376,12 @@ fn prepare_line_frame_cache(id: usize, lines: &[JudgeLine], res: &Resource, cach
 
     cache.positions[id] = position;
     cache.rotations[id] = rotation;
-    cache.transforms[id] = Rotation2::new(rotation.to_radians()).to_homogeneous().append_translation(&position);
+    cache.transforms[id] = if rotation == 0. {
+        Matrix::new(1., 0., position.x, 0., 1., position.y, 0., 0., 1.)
+    } else {
+        let (s, c) = rotation.to_radians().sin_cos();
+        Matrix::new(c, -s, position.x, s, c, position.y, 0., 0., 1.)
+    };
     cache.line_heights[id] = line.height.now() as f64;
     cache.states[id] = 2;
 }

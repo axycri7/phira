@@ -4,7 +4,6 @@ use macroquad::{
     window::get_internal_gl,
 };
 use miniquad::{gl::GLuint, FilterMode, RenderPass, Texture, TextureFormat};
-use std::collections::BTreeMap;
 
 use super::resource::MAX_SIZE;
 
@@ -160,22 +159,36 @@ impl Drop for MSRenderTarget {
     }
 }
 
+const QUAD_INDICES: [u16; MAX_SIZE * 6] = {
+    let mut indices = [0u16; MAX_SIZE * 6];
+    let mut i = 0;
+    while i < MAX_SIZE {
+        let v = (i * 4) as u16;
+        let o = i * 6;
+        indices[o] = v;
+        indices[o + 1] = v + 1;
+        indices[o + 2] = v + 2;
+        indices[o + 3] = v;
+        indices[o + 4] = v + 2;
+        indices[o + 5] = v + 3;
+        i += 1;
+    }
+    indices
+};
+
 struct NoteBatchMesh {
     vertices: Vec<Vertex>,
-    indices: Vec<u16>,
 }
 
 impl NoteBatchMesh {
     fn new() -> Self {
         Self {
             vertices: Vec::with_capacity(MAX_SIZE * 4),
-            indices: Vec::with_capacity(MAX_SIZE * 6),
         }
     }
 
     fn clear(&mut self) {
         self.vertices.clear();
-        self.indices.clear();
     }
 
     fn is_full(&self) -> bool {
@@ -187,27 +200,26 @@ impl NoteBatchMesh {
     }
 
     fn push_quad(&mut self, vertices: [Vertex; 4]) {
-        let i = self.vertices.len() as u16;
         self.vertices.extend_from_slice(&vertices);
-        self.indices.extend_from_slice(&[i, i + 1, i + 2, i, i + 2, i + 3]);
     }
 }
 
-type NoteBatchMap = BTreeMap<(i8, GLuint), Vec<NoteBatchMesh>>;
+type NoteBatchEntry = ((i8, GLuint), Vec<NoteBatchMesh>);
 
 /// Reusable note quad batcher.
 ///
-/// The previous note path moved the whole map out on every flush, dropping all
-/// mesh allocations at frame end. This keeps per-order/texture buffers around
-/// and only clears their lengths between frames.
+/// Keeps per-order/texture buffers in a flat sorted slice with a 1-slot hot
+/// cache and shares a static quad index table across all batches.
 #[derive(Default)]
 pub struct NoteBuffer {
-    batches: NoteBatchMap,
+    batches: Vec<NoteBatchEntry>,
+    last_key: Option<(i8, GLuint)>,
+    last_idx: usize,
 }
 
 impl NoteBuffer {
     pub fn begin_frame(&mut self) {
-        for meshes in self.batches.values_mut() {
+        for (_, meshes) in &mut self.batches {
             for mesh in meshes {
                 mesh.clear();
             }
@@ -215,7 +227,21 @@ impl NoteBuffer {
     }
 
     pub fn push_quad(&mut self, key: (i8, GLuint), vertices: [Vertex; 4]) {
-        let meshes = self.batches.entry(key).or_default();
+        let idx = if self.last_key == Some(key) {
+            self.last_idx
+        } else {
+            let idx = match self.batches.binary_search_by_key(&key, |(k, _)| *k) {
+                Ok(idx) => idx,
+                Err(idx) => {
+                    self.batches.insert(idx, (key, Vec::new()));
+                    idx
+                }
+            };
+            self.last_key = Some(key);
+            self.last_idx = idx;
+            idx
+        };
+        let meshes = &mut self.batches[idx].1;
         if meshes.last().is_none_or(NoteBatchMesh::is_full) {
             meshes.push(NoteBatchMesh::new());
         }
@@ -227,11 +253,15 @@ impl NoteBuffer {
         gl.flush();
         let gl = gl.quad_gl;
         gl.draw_mode(DrawMode::Triangles);
-        for ((_, tex_id), meshes) in self.batches.iter_mut() {
+        for ((_, tex_id), meshes) in &mut self.batches {
+            if meshes.iter().all(NoteBatchMesh::is_empty) {
+                continue;
+            }
             gl.texture(Some(Texture2D::from_miniquad_texture(unsafe { Texture::from_raw_id(*tex_id, miniquad::TextureFormat::RGBA8) })));
             for mesh in meshes.iter() {
                 if !mesh.is_empty() {
-                    gl.geometry(&mesh.vertices, &mesh.indices);
+                    let index_count = (mesh.vertices.len() / 4) * 6;
+                    gl.geometry(&mesh.vertices, &QUAD_INDICES[..index_count]);
                 }
             }
         }

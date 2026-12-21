@@ -73,7 +73,6 @@ pub struct Effect {
     time_range: Range<f64>,
     t: f64,
     material: Material,
-    defaults: Vec<Box<dyn Uniform>>,
     uniforms: Vec<Box<dyn Uniform>>,
     pub global: bool,
 }
@@ -124,22 +123,30 @@ impl Effect {
         for u in &uniforms {
             add_uniform(u.uniform_pair());
         }
+        let material = load_material(
+            VERTEX_SHADER,
+            shader,
+            MaterialParams {
+                uniforms: new_uniforms,
+                textures: vec!["screenTexture".to_owned()],
+                ..Default::default()
+            },
+        )?;
+        for def in &defaults {
+            def.apply(&material);
+        }
         Ok(Self {
             time_range,
             t: f64::NEG_INFINITY,
-            defaults,
-            material: load_material(
-                VERTEX_SHADER,
-                shader,
-                MaterialParams {
-                    uniforms: new_uniforms,
-                    textures: vec!["screenTexture".to_owned()],
-                    ..Default::default()
-                },
-            )?,
+            material,
             uniforms,
             global,
         })
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.time_range.contains(&self.t)
     }
 
     pub fn update(&mut self, res: &Resource) {
@@ -170,15 +177,12 @@ impl Effect {
     }
 
     pub fn render_on(&self, target: &mut MSRenderTarget, aspect_ratio: f32, viewport: (i32, i32, i32, i32)) {
-        if !self.time_range.contains(&self.t) {
+        if !self.is_active() {
             return;
         }
         let mut gl = unsafe { get_internal_gl() };
         gl.flush();
 
-        for def in &self.defaults {
-            def.apply(&self.material);
-        }
         for uniform in &self.uniforms {
             uniform.apply(&self.material);
         }

@@ -90,17 +90,48 @@ impl Signal for WeightedGaussianNote {
             return vec![0.0; ts.len()];
         }
         let inv_sigma = 1.0 / self.sigma;
-        ts.iter()
-            .map(|&t| {
-                self.notes
+        let cutoff = 8.0 * self.sigma;
+        let ts_sorted = ts.windows(2).all(|w| w[0] <= w[1]);
+        let mut out = Vec::with_capacity(ts.len());
+        if ts_sorted {
+            let mut lo = 0usize;
+            let mut hi = 0usize;
+            for &t in ts {
+                let min_t = t - cutoff;
+                let max_t = t + cutoff;
+                while lo < self.notes.len() && self.notes[lo].time < min_t {
+                    lo += 1;
+                }
+                if hi < lo {
+                    hi = lo;
+                }
+                while hi < self.notes.len() && self.notes[hi].time <= max_t {
+                    hi += 1;
+                }
+                let sum: f32 = self.notes[lo..hi]
                     .iter()
                     .map(|note| {
                         let d = (t - note.time) * inv_sigma;
                         note.weight * ((-0.5 * d * d).exp()) as f32
                     })
-                    .sum::<f32>()
-            })
-            .collect()
+                    .sum();
+                out.push(sum);
+            }
+        } else {
+            for &t in ts {
+                let lo = self.notes.partition_point(|note| note.time < t - cutoff);
+                let hi = self.notes.partition_point(|note| note.time <= t + cutoff);
+                let sum: f32 = self.notes[lo..hi]
+                    .iter()
+                    .map(|note| {
+                        let d = (t - note.time) * inv_sigma;
+                        note.weight * ((-0.5 * d * d).exp()) as f32
+                    })
+                    .sum();
+                out.push(sum);
+            }
+        }
+        out
     }
 }
 

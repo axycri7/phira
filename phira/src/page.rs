@@ -180,10 +180,12 @@ impl Illustration {
                 *self.loaded.lock().unwrap() = Some(self.texture.clone());
                 self.task = None;
                 self.load_time = t;
-            } else if let Some(loaded) = self.loaded.lock().unwrap().clone() {
-                self.texture = loaded;
-                self.load_time = t;
-                self.task = None;
+            } else if Arc::strong_count(&self.loaded) > 1 {
+                if let Some(loaded) = self.loaded.lock().unwrap().clone() {
+                    self.texture = loaded;
+                    self.load_time = t;
+                    self.task = None;
+                }
             }
         } else if self.load_time.is_nan() {
             self.load_time = t;
@@ -356,9 +358,10 @@ impl Fader {
             if s == "PHIRA" {
                 x -= ui.back_rect().w;
             }
+            let mut buf = [0u8; 4];
             for c in s.chars() {
                 x += ui
-                    .text(c.to_string())
+                    .text(c.encode_utf8(&mut buf))
                     .pos(x, tp)
                     .anchor(0., 0.)
                     .size(1.2)

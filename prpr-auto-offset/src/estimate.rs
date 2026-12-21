@@ -45,16 +45,14 @@ fn normalized_cross_correlation(note: &[f32], audio: &[f32], max_lag_bins: usize
 
     for lag_offset in 0..=2 * max_lag_bins {
         let lag = lag_offset as isize - max_lag_bins as isize;
-        let mut dot = 0.0f64;
-
-        (0..n).for_each(|i| {
-            let j = i as isize + lag;
-            if j >= 0 && j < audio.len() as isize {
-                let av = note[i] as f64;
-                let bv = audio[j as usize] as f64;
-                dot += av * bv;
-            }
-        });
+        let i_start = (-lag).max(0) as usize;
+        let i_end = (audio.len() as isize - lag).min(n as isize).max(i_start as isize) as usize;
+        let j_start = (i_start as isize + lag) as usize;
+        let dot: f64 = note[i_start..i_end]
+            .iter()
+            .zip(&audio[j_start..j_start + (i_end - i_start)])
+            .map(|(&a, &b)| a as f64 * b as f64)
+            .sum();
 
         let value = if denom > 0.0 { (dot / denom).clamp(0.0, 1.0) as f32 } else { 0.0 };
         corr.push(value);

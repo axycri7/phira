@@ -398,12 +398,16 @@ struct CpuParticle {
     color: Color,
 }
 
+struct PostProcessingResources {
+    pass: RenderPass,
+    pipeline: Pipeline,
+    bindings: Bindings,
+}
+
 pub struct Emitter {
     pipeline: Pipeline,
     bindings: Bindings,
-    post_processing_pass: RenderPass,
-    post_processing_pipeline: Pipeline,
-    post_processing_bindings: Bindings,
+    post_processing: Option<PostProcessingResources>,
 
     gpu_particles: Vec<GpuParticle>,
     cpu_counterpart: Vec<CpuParticle>,
@@ -424,6 +428,68 @@ pub struct Emitter {
 
 impl Emitter {
     const MAX_PARTICLES: usize = 12000;
+
+    fn build_post_processing(ctx: &mut Context) -> PostProcessingResources {
+        let shader = Shader::new(ctx, post_processing_shader::VERTEX, post_processing_shader::FRAGMENT, post_processing_shader::meta()).unwrap();
+
+        let pipeline = Pipeline::with_params(
+            ctx,
+            &[BufferLayout::default(), BufferLayout::default()],
+            &[
+                VertexAttribute::with_buffer("pos", VertexFormat::Float2, 0),
+                VertexAttribute::with_buffer("uv", VertexFormat::Float2, 0),
+            ],
+            shader,
+            PipelineParams {
+                color_blend: Some(BlendState::new(
+                    Equation::Add,
+                    BlendFactor::Value(BlendValue::SourceAlpha),
+                    BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
+                )),
+                ..Default::default()
+            },
+        );
+        let pass = {
+            let color_img = Texture::new_render_texture(
+                ctx,
+                TextureParams {
+                    width: 320,
+                    height: 200,
+                    format: TextureFormat::RGBA8,
+                    ..Default::default()
+                },
+            );
+            color_img.set_filter(ctx, FilterMode::Nearest);
+
+            RenderPass::new(ctx, color_img, None)
+        };
+
+        let bindings = {
+            #[rustfmt::skip]
+            let vertices: &[f32] = &[
+                // positions   uv
+                -1.0, -1.0,    0.0, 0.0,
+                 1.0, -1.0,    1.0, 0.0,
+                 1.0,  1.0,    1.0, 1.0,
+                -1.0,  1.0,    0.0, 1.0,
+            ];
+
+            let vertex_buffer = Buffer::immutable(ctx, BufferType::VertexBuffer, vertices);
+
+            #[rustfmt::skip]
+            let indices: &[u16] = &[
+                0, 1, 2, 0, 2, 3
+            ];
+            let index_buffer = Buffer::immutable(ctx, BufferType::IndexBuffer, indices);
+            Bindings {
+                vertex_buffers: vec![vertex_buffer],
+                index_buffer,
+                images: vec![pass.texture(ctx)],
+            }
+        };
+
+        PostProcessingResources { pass, pipeline, bindings }
+    }
 
     pub fn new(config: EmitterConfig) -> Emitter {
         let InternalGlContext { quad_context: ctx, .. } = unsafe { get_internal_gl() };
@@ -478,77 +544,18 @@ impl Emitter {
             },
         );
 
-        let post_processing_shader =
-            Shader::new(ctx, post_processing_shader::VERTEX, post_processing_shader::FRAGMENT, post_processing_shader::meta()).unwrap();
-
-        let post_processing_pipeline = Pipeline::with_params(
-            ctx,
-            &[BufferLayout::default(), BufferLayout::default()],
-            &[
-                VertexAttribute::with_buffer("pos", VertexFormat::Float2, 0),
-                VertexAttribute::with_buffer("uv", VertexFormat::Float2, 0),
-            ],
-            post_processing_shader,
-            PipelineParams {
-                color_blend: Some(BlendState::new(
-                    Equation::Add,
-                    BlendFactor::Value(BlendValue::SourceAlpha),
-                    BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
-                )),
-                ..Default::default()
-            },
-        );
-        let post_processing_pass = {
-            let color_img = Texture::new_render_texture(
-                ctx,
-                TextureParams {
-                    width: 320,
-                    height: 200,
-                    format: TextureFormat::RGBA8,
-                    ..Default::default()
-                },
-            );
-            color_img.set_filter(ctx, FilterMode::Nearest);
-
-            RenderPass::new(ctx, color_img, None)
-        };
-
-        let post_processing_bindings = {
-            #[rustfmt::skip]
-            let vertices: &[f32] = &[
-                // positions   uv
-                -1.0, -1.0,    0.0, 0.0,
-                 1.0, -1.0,    1.0, 0.0,
-                 1.0,  1.0,    1.0, 1.0,
-                -1.0,  1.0,    0.0, 1.0,
-            ];
-
-            let vertex_buffer = Buffer::immutable(ctx, BufferType::VertexBuffer, vertices);
-
-            #[rustfmt::skip]
-            let indices: &[u16] = &[
-                0, 1, 2, 0, 2, 3
-            ];
-            let index_buffer = Buffer::immutable(ctx, BufferType::IndexBuffer, indices);
-            Bindings {
-                vertex_buffers: vec![vertex_buffer],
-                index_buffer,
-                images: vec![post_processing_pass.texture(ctx)],
-            }
-        };
+        let post_processing = config.post_processing.is_some().then(|| Self::build_post_processing(ctx));
 
         Emitter {
             blend_mode: config.blend_mode,
             batched_size_curve: config.size_curve.as_ref().map(|curve| curve.batch()),
-            post_processing_pass,
-            post_processing_pipeline,
-            post_processing_bindings,
+            post_processing,
             config,
             pipeline,
             bindings,
             position: vec2(0.0, 0.0),
-            gpu_particles: Vec::with_capacity(Self::MAX_PARTICLES),
-            cpu_counterpart: Vec::with_capacity(Self::MAX_PARTICLES),
+            gpu_particles: Vec::with_capacity(256),
+            cpu_counterpart: Vec::with_capacity(256),
             particles_spawned: 0,
             last_emit_time: 0.0,
             time_passed: 0.0,
@@ -658,6 +665,10 @@ impl Emitter {
             self.config.emitting = false;
         }
 
+        let c_start = self.config.colors_curve.start.to_vec();
+        let c_mid = self.config.colors_curve.mid.to_vec();
+        let c_end = self.config.colors_curve.end.to_vec();
+        let atlas_inv = self.config.atlas.as_ref().map(|atlas| (1.0 / atlas.n as f32, 1.0 / atlas.m as f32));
         for (gpu, cpu) in self.gpu_particles.iter_mut().zip(&mut self.cpu_counterpart) {
             // TODO: this is not quite the way to apply acceleration, this is not
             // fps independent and just wrong
@@ -665,30 +676,28 @@ impl Emitter {
             cpu.angular_velocity += cpu.angular_velocity * self.config.angular_accel * dt;
             cpu.angular_velocity *= 1.0 - self.config.angular_damping;
 
-            gpu.color = {
-                let t = cpu.lived / cpu.lifetime;
-                if t < 0.5 {
-                    let t = t * 2.;
-                    self.config.colors_curve.start.to_vec() * (1.0 - t) + self.config.colors_curve.mid.to_vec() * t
-                } else {
-                    let t = (t - 0.5) * 2.;
-                    self.config.colors_curve.mid.to_vec() * (1.0 - t) + self.config.colors_curve.end.to_vec() * t
-                }
+            let life_t = if cpu.lifetime != 0.0 { cpu.lived / cpu.lifetime } else { 0.0 };
+            gpu.color = if life_t < 0.5 {
+                let t = life_t * 2.;
+                c_start * (1.0 - t) + c_mid * t
+            } else {
+                let t = (life_t - 0.5) * 2.;
+                c_mid * (1.0 - t) + c_end * t
             };
             gpu.color *= cpu.color.to_vec();
             gpu.pos += vec4(cpu.velocity.x, cpu.velocity.y, cpu.angular_velocity, 0.0) * dt;
 
-            gpu.pos.w = cpu.initial_size * self.batched_size_curve.as_ref().map_or(1.0, |curve| curve.get(cpu.lived / cpu.lifetime));
+            gpu.pos.w = cpu.initial_size * self.batched_size_curve.as_ref().map_or(1.0, |curve| curve.get(life_t));
 
             if cpu.lifetime != 0.0 {
-                gpu.data.y = cpu.lived / cpu.lifetime;
+                gpu.data.y = life_t;
             }
 
             //cpu.lived = f32::min(cpu.lived + dt, cpu.lifetime);
             cpu.lived += dt;
             cpu.velocity += self.config.gravity * dt;
 
-            if let Some(atlas) = &self.config.atlas {
+            if let (Some(atlas), Some((inv_n, inv_m))) = (&self.config.atlas, atlas_inv) {
                 if cpu.lifetime != 0.0 {
                     cpu.frame = (cpu.lived / cpu.lifetime * (atlas.end_index - atlas.start_index) as f32) as u16 + atlas.start_index;
                 }
@@ -696,7 +705,7 @@ impl Emitter {
                 let x = cpu.frame % atlas.n;
                 let y = cpu.frame / atlas.n;
 
-                gpu.uv = vec4(x as f32 / atlas.n as f32, y as f32 / atlas.m as f32, 1.0 / atlas.n as f32, 1.0 / atlas.m as f32);
+                gpu.uv = vec4(x as f32 * inv_n, y as f32 * inv_m, inv_n, inv_m);
             } else {
                 gpu.uv = vec4(0.0, 0.0, 1.0, 1.0);
             }
@@ -714,7 +723,9 @@ impl Emitter {
             }
         }
 
-        self.bindings.vertex_buffers[1].update(ctx, &self.gpu_particles[..]);
+        if !self.gpu_particles.is_empty() {
+            self.bindings.vertex_buffers[1].update(ctx, &self.gpu_particles[..]);
+        }
     }
 
     /// Immediately emit N particles, ignoring "emitting" and "amount" params of EmitterConfig
@@ -749,7 +760,8 @@ impl Emitter {
                 ctx.begin_default_pass(PassAction::Nothing);
             }
         } else {
-            ctx.begin_pass(self.post_processing_pass, PassAction::clear_color(0.0, 0.0, 0.0, 0.0));
+            let pp = self.post_processing.get_or_insert_with(|| Self::build_post_processing(ctx));
+            ctx.begin_pass(pp.pass, PassAction::clear_color(0.0, 0.0, 0.0, 0.0));
         };
 
         ctx.apply_pipeline(&self.pipeline);
@@ -764,6 +776,7 @@ impl Emitter {
         ctx.end_render_pass();
 
         if self.config.post_processing.is_some() {
+            let pp = self.post_processing.as_ref().unwrap();
             let pass = quad_gl.get_active_render_pass();
             if let Some(pass) = pass {
                 ctx.begin_pass(pass, PassAction::Nothing);
@@ -771,13 +784,13 @@ impl Emitter {
                 ctx.begin_default_pass(PassAction::Nothing);
             }
 
-            ctx.apply_pipeline(&self.post_processing_pipeline);
+            ctx.apply_pipeline(&pp.pipeline);
             let (x, y, w, h) = quad_gl
                 .get_viewport()
                 .unwrap_or_else(|| (0, 0, screen_width() as _, screen_height() as _));
             ctx.apply_viewport(x, y, w, h);
 
-            ctx.apply_bindings(&self.post_processing_bindings);
+            ctx.apply_bindings(&pp.bindings);
 
             ctx.draw(0, 6, 1);
 
@@ -798,6 +811,9 @@ impl Emitter {
         self.position = pos;
 
         self.update(ctx, dt);
+        if self.gpu_particles.is_empty() {
+            return;
+        }
 
         self.setup_render_pass(quad_gl, ctx);
         self.perform_render_pass(quad_gl, ctx);
