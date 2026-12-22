@@ -1,15 +1,28 @@
 #!/usr/bin/env bash
 # build_android.sh — build phira for Android on an arm64 Mac using Docker
 # Usage:
-#   ./build_android.sh                        # build arm64 .so + repack + sign APK (default)
+#   ./build_android.sh                        # build arm64 .so + repack + sign APK (default: official miniquad, no ANGLE)
 #   SIGN_APK=0 ./build_android.sh             # build .so only
 #   TARGET=armv7-linux-androideabi ./build_android.sh
 #   TARGET=ALL ./build_android.sh             # build arm64 + arm32 APKs
 #
+# Build-time matrix (4 combinations via MINIQUAD x ANGLE):
+#   MINIQUAD=official ANGLE=0 ./build_android.sh  # official prpr-miniquad + system EGL  (default, pre-release #1)
+#   MINIQUAD=official ANGLE=1 ./build_android.sh  # official prpr-miniquad + bundled ANGLE libs
+#   MINIQUAD=angle    ANGLE=0 ./build_android.sh  # ANGLE prpr-miniquad    + system EGL
+#   MINIQUAD=angle    ANGLE=1 ./build_android.sh  # ANGLE prpr-miniquad    + bundled ANGLE libs (pre-release #2)
+#
+# Optional overrides:
+#   MINIQUAD_ANGLE_REPO=https://github.com/axycri7/prpr-miniquad
+#   MINIQUAD_ANGLE_REV=dcab9b7
+#   ANGLE_RELEASE_REPO=axycri7/build-angle
+#
 # Outputs land in:
-#   target/android-<arch>/libphira.so
-#   target/android-<arch>/phira-unsigned.apk
-#   target/android-<arch>/phira-signed.apk
+#   target/android-<arch>[suffix]/libphira.so
+#   target/android-<arch>[suffix]/phira-unsigned.apk
+#   target/android-<arch>[suffix]/phira-signed.apk
+#   where [suffix] is: "" (official+0), "-official-angle" (official+1),
+#                      "-angle-miniquad" (angle+0), "-angle" (angle+1)
 #
 # On first run a signing key is auto-generated in the "phira-keystore" volume.
 # If ./apk/input.apk is absent, single-target builds download the base APK automatically.
@@ -19,6 +32,11 @@ set -euo pipefail
 TARGET="${TARGET:-aarch64-linux-android}"
 SIGN_APK="${SIGN_APK:-1}"
 PKG_NAME="${PKG_NAME:-i7.axycr.phiradbg}"
+MINIQUAD="${MINIQUAD:-official}"
+ANGLE="${ANGLE:-0}"
+MINIQUAD_ANGLE_REPO="${MINIQUAD_ANGLE_REPO:-https://github.com/axycri7/prpr-miniquad}"
+MINIQUAD_ANGLE_REV="${MINIQUAD_ANGLE_REV:-dcab9b7}"
+ANGLE_RELEASE_REPO="${ANGLE_RELEASE_REPO:-axycri7/build-angle}"
 
 IMAGE="phira-android-builder"
 CONTAINER_NAME="phira-android-build"
@@ -42,6 +60,24 @@ arch_label_for_target() {
     esac
 }
 
+case "${MINIQUAD}" in
+    official | angle) ;;
+    *)
+        echo "ERROR: unsupported MINIQUAD=${MINIQUAD}" >&2
+        echo "Supported values: official, angle" >&2
+        exit 1
+        ;;
+esac
+
+case "${ANGLE}" in
+    0 | 1) ;;
+    *)
+        echo "ERROR: unsupported ANGLE=${ANGLE}" >&2
+        echo "Supported values: 0, 1" >&2
+        exit 1
+        ;;
+esac
+
 if [[ "${TARGET}" == "ALL" ]]; then
     BUILD_TARGETS=("${SUPPORTED_TARGETS[@]}")
 else
@@ -49,6 +85,22 @@ else
     arch_label_for_target "${TARGET}" > /dev/null
     BUILD_TARGETS=("${TARGET}")
 fi
+
+if [[ "${ANGLE}" == "1" ]]; then
+    for build_target in "${BUILD_TARGETS[@]}"; do
+        if [[ "${build_target}" != "aarch64-linux-android" ]]; then
+            echo "ERROR: ANGLE=1 currently supports only aarch64-linux-android, got ${build_target}" >&2
+            exit 1
+        fi
+    done
+fi
+
+case "${MINIQUAD}:${ANGLE}" in
+    official:0) OUT_SUFFIX="" ;;
+    official:1) OUT_SUFFIX="-official-angle" ;;
+    angle:0)    OUT_SUFFIX="-angle-miniquad" ;;
+    angle:1)    OUT_SUFFIX="-angle" ;;
+esac
 
 # ── Volume names (persist across builds) ─────────────────────────────────────
 VOL_CARGO_REGISTRY="phira-cargo-registry"
@@ -115,7 +167,8 @@ run_android_build() {
     local apk_input
 
     arch_label="$(arch_label_for_target "${build_target}")"
-    out_dir="$(pwd)/target/android-${arch_label}"
+    local out_name="android-${arch_label}${OUT_SUFFIX}"
+    out_dir="$(pwd)/target/${out_name}"
     mkdir -p "${out_dir}"
 
     DOCKER_ARGS=(
@@ -125,6 +178,11 @@ run_android_build() {
         -e "TARGET=${build_target}"
         -e "SIGN_APK=${SIGN_APK}"
         -e "PKG_NAME=${PKG_NAME}"
+        -e "MINIQUAD=${MINIQUAD}"
+        -e "MINIQUAD_ANGLE_REPO=${MINIQUAD_ANGLE_REPO}"
+        -e "MINIQUAD_ANGLE_REV=${MINIQUAD_ANGLE_REV}"
+        -e "ANGLE=${ANGLE}"
+        -e "ANGLE_RELEASE_REPO=${ANGLE_RELEASE_REPO}"
 
         -v "$(pwd):/src"
         -v "${VOL_CARGO_REGISTRY}:/cargo/registry"
@@ -151,15 +209,15 @@ run_android_build() {
         )
     fi
 
-    echo "=== Starting build container for ${build_target} (${arch_label}) ==="
+    echo "=== Starting build container for ${build_target} (${arch_label}, MINIQUAD=${MINIQUAD}, ANGLE=${ANGLE}) ==="
     docker run "${DOCKER_ARGS[@]}" "${IMAGE}"
 
     echo ""
-    echo "=== Done: ${build_target} ==="
-    echo "    .so          → target/android-${arch_label}/libphira.so"
+    echo "=== Done: ${build_target} (MINIQUAD=${MINIQUAD}, ANGLE=${ANGLE}) ==="
+    echo "    .so          → target/${out_name}/libphira.so"
     if [[ "${SIGN_APK}" == "1" ]]; then
-        echo "    unsigned APK → target/android-${arch_label}/phira-unsigned.apk"
-        echo "    signed APK   → target/android-${arch_label}/phira-signed.apk"
+        echo "    unsigned APK → target/${out_name}/phira-unsigned.apk"
+        echo "    signed APK   → target/${out_name}/phira-signed.apk"
     fi
 }
 
