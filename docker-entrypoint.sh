@@ -6,7 +6,10 @@ ANDROID_API="${ANDROID_API:-35}"
 RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-nightly-2026-01-01}"
 MINIQUAD="${MINIQUAD:-official}"
 MINIQUAD_ANGLE_REPO="${MINIQUAD_ANGLE_REPO:-https://github.com/axycri7/prpr-miniquad}"
-MINIQUAD_ANGLE_REV="${MINIQUAD_ANGLE_REV:-dcab9b7}"
+MINIQUAD_ANGLE_REV="${MINIQUAD_ANGLE_REV:-f9a6fdb}"
+MACROQUAD="${MACROQUAD:-${MINIQUAD}}"
+MACROQUAD_ANGLE_REPO="${MACROQUAD_ANGLE_REPO:-https://github.com/axycri7/prpr-macroquad}"
+MACROQUAD_ANGLE_REV="${MACROQUAD_ANGLE_REV:-7510d40}"
 ANGLE="${ANGLE:-0}"
 ANGLE_RELEASE_REPO="${ANGLE_RELEASE_REPO:-axycri7/build-angle}"
 
@@ -23,6 +26,15 @@ case "${MINIQUAD}" in
     official | angle) ;;
     *)
         echo "ERROR: unsupported MINIQUAD=${MINIQUAD}" >&2
+        echo "Supported values: official, angle" >&2
+        exit 1
+        ;;
+esac
+
+case "${MACROQUAD}" in
+    official | angle) ;;
+    *)
+        echo "ERROR: unsupported MACROQUAD=${MACROQUAD}" >&2
         echo "Supported values: official, angle" >&2
         exit 1
         ;;
@@ -181,19 +193,32 @@ CARGO_ARGS=(
     build --release
     -p phira
 )
-if [[ "${MINIQUAD}" == "angle" ]]; then
+if [[ "${MINIQUAD}" == "angle" || "${MACROQUAD}" == "angle" ]]; then
     LOCK_DIR="$(mktemp -d)"
     CLEANUP_PATHS+=("${LOCK_DIR}")
     cp /src/Cargo.lock "${LOCK_DIR}/Cargo.lock"
     CARGO_ARGS+=(
         -Z unstable-options
         --lockfile-path "${LOCK_DIR}/Cargo.lock"
+    )
+fi
+if [[ "${MINIQUAD}" == "angle" ]]; then
+    CARGO_ARGS+=(
         --config "patch.\"https://github.com/Mivik/prpr-miniquad\".miniquad.git=\"${MINIQUAD_ANGLE_REPO}\""
         --config "patch.\"https://github.com/Mivik/prpr-miniquad\".miniquad.rev=\"${MINIQUAD_ANGLE_REV}\""
     )
     echo "=== Using ANGLE prpr-miniquad (${MINIQUAD_ANGLE_REPO} @ ${MINIQUAD_ANGLE_REV}) ==="
 else
     echo "=== Using official prpr-miniquad ==="
+fi
+if [[ "${MACROQUAD}" == "angle" ]]; then
+    CARGO_ARGS+=(
+        --config "patch.\"https://github.com/Mivik/prpr-macroquad\".macroquad.git=\"${MACROQUAD_ANGLE_REPO}\""
+        --config "patch.\"https://github.com/Mivik/prpr-macroquad\".macroquad.rev=\"${MACROQUAD_ANGLE_REV}\""
+    )
+    echo "=== Using ANGLE prpr-macroquad (${MACROQUAD_ANGLE_REPO} @ ${MACROQUAD_ANGLE_REV}) ==="
+else
+    echo "=== Using official prpr-macroquad ==="
 fi
 
 echo "=== Building libphira.so for ${TARGET} ==="

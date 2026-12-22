@@ -14,7 +14,10 @@
 #
 # Optional overrides:
 #   MINIQUAD_ANGLE_REPO=https://github.com/axycri7/prpr-miniquad
-#   MINIQUAD_ANGLE_REV=dcab9b7
+#   MINIQUAD_ANGLE_REV=f9a6fdb
+#   MACROQUAD=official|angle (defaults to MINIQUAD)
+#   MACROQUAD_ANGLE_REPO=https://github.com/axycri7/prpr-macroquad
+#   MACROQUAD_ANGLE_REV=7510d40
 #   ANGLE_RELEASE_REPO=axycri7/build-angle
 #
 # Outputs land in:
@@ -33,9 +36,12 @@ TARGET="${TARGET:-aarch64-linux-android}"
 SIGN_APK="${SIGN_APK:-1}"
 PKG_NAME="${PKG_NAME:-i7.axycr.phiradbg}"
 MINIQUAD="${MINIQUAD:-official}"
+MACROQUAD="${MACROQUAD:-${MINIQUAD}}"
 ANGLE="${ANGLE:-0}"
 MINIQUAD_ANGLE_REPO="${MINIQUAD_ANGLE_REPO:-https://github.com/axycri7/prpr-miniquad}"
-MINIQUAD_ANGLE_REV="${MINIQUAD_ANGLE_REV:-dcab9b7}"
+MINIQUAD_ANGLE_REV="${MINIQUAD_ANGLE_REV:-f9a6fdb}"
+MACROQUAD_ANGLE_REPO="${MACROQUAD_ANGLE_REPO:-https://github.com/axycri7/prpr-macroquad}"
+MACROQUAD_ANGLE_REV="${MACROQUAD_ANGLE_REV:-7510d40}"
 ANGLE_RELEASE_REPO="${ANGLE_RELEASE_REPO:-axycri7/build-angle}"
 
 IMAGE="phira-android-builder"
@@ -64,6 +70,15 @@ case "${MINIQUAD}" in
     official | angle) ;;
     *)
         echo "ERROR: unsupported MINIQUAD=${MINIQUAD}" >&2
+        echo "Supported values: official, angle" >&2
+        exit 1
+        ;;
+esac
+
+case "${MACROQUAD}" in
+    official | angle) ;;
+    *)
+        echo "ERROR: unsupported MACROQUAD=${MACROQUAD}" >&2
         echo "Supported values: official, angle" >&2
         exit 1
         ;;
@@ -181,6 +196,9 @@ run_android_build() {
         -e "MINIQUAD=${MINIQUAD}"
         -e "MINIQUAD_ANGLE_REPO=${MINIQUAD_ANGLE_REPO}"
         -e "MINIQUAD_ANGLE_REV=${MINIQUAD_ANGLE_REV}"
+        -e "MACROQUAD=${MACROQUAD}"
+        -e "MACROQUAD_ANGLE_REPO=${MACROQUAD_ANGLE_REPO}"
+        -e "MACROQUAD_ANGLE_REV=${MACROQUAD_ANGLE_REV}"
         -e "ANGLE=${ANGLE}"
         -e "ANGLE_RELEASE_REPO=${ANGLE_RELEASE_REPO}"
 
