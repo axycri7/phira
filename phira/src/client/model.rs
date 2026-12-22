@@ -16,7 +16,7 @@ pub use record::*;
 mod user;
 pub use user::*;
 
-use super::{request_url, Client, API_URL};
+use super::{request_url, send_raw, Client, API_URL};
 use crate::{
     dir, get_data,
     images::{THUMBNAIL_HEIGHT, THUMBNAIL_WIDTH},
@@ -197,7 +197,7 @@ impl File {
 
     pub async fn fetch(&self) -> Result<Bytes> {
         async fn fetch_raw(f: &File) -> Result<Response> {
-            Ok(f.request().send().await?)
+            send_raw(f.request()).await
         }
         match cacache::read(&*CACHE_DIR, &self.url).await {
             Ok(data) => Ok(data.into()),

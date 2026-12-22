@@ -1,6 +1,6 @@
 use super::{MSRenderTarget, Matrix, NoteBuffer, Point, NOTE_WIDTH_RATIO_BASE};
 use crate::{
-    config::{Config, EffectQuality},
+    config::Config,
     ext::{create_audio_manger, nalgebra_to_glm, SafeTexture},
     fs::FileSystem,
     info::ChartInfo,
@@ -11,13 +11,7 @@ use macroquad::prelude::*;
 use miniquad::{gl::GL_LINEAR, TextureWrap};
 use sasa::{AudioClip, AudioManager, Sfx};
 use serde::Deserialize;
-use std::{
-    cell::RefCell,
-    collections::HashMap,
-    ops::DerefMut,
-    path::Path,
-    sync::atomic::AtomicU32,
-};
+use std::{cell::RefCell, collections::HashMap, ops::DerefMut, path::Path, sync::atomic::AtomicU32};
 
 pub const MAX_SIZE: usize = 256;
 pub static DPI_VALUE: AtomicU32 = AtomicU32::new(250);
@@ -296,26 +290,58 @@ impl ResourcePack {
     }
 }
 
+const HIT_FX_MAX_PER_POS: usize = 4;
+const HIT_FX_POS_BINS: f32 = 50.;
+
+struct HitFxSlots {
+    time: f32,
+    last_pruned: f32,
+    active: Vec<((i16, i16), f32)>,
+}
+
+impl Default for HitFxSlots {
+    fn default() -> Self {
+        Self {
+            time: 0.,
+            last_pruned: f32::NAN,
+            active: Vec::new(),
+        }
+    }
+}
+
+impl HitFxSlots {
+    fn key(pt: Vec2) -> (i16, i16) {
+        ((pt.x * HIT_FX_POS_BINS).round() as i16, (pt.y * HIT_FX_POS_BINS).round() as i16)
+    }
+
+    fn tick(&mut self, dt: f32) {
+        self.time += dt;
+        let now = self.time;
+        self.active.retain(|(_, expire)| *expire > now);
+        self.last_pruned = now;
+    }
+
+    fn try_occupy(&mut self, pt: Vec2, lifetime: f32) -> bool {
+        let now = self.time;
+        if self.last_pruned != now {
+            self.active.retain(|(_, expire)| *expire > now);
+            self.last_pruned = now;
+        }
+        let key = Self::key(pt);
+        if self.active.iter().filter(|(pos, _)| *pos == key).count() >= HIT_FX_MAX_PER_POS {
+            return false;
+        }
+        self.active.push((key, now + lifetime.max(0.)));
+        true
+    }
+}
+
 pub struct ParticleEmitter {
     pub scale: f32,
     pub emitter: Emitter,
     pub emitter_square: Emitter,
     pub hide_particles: bool,
-}
-
-#[derive(Clone, Copy)]
-pub struct HitParticleParams {
-    pub extra_count: usize,
-    pub lifetime_scale: f32,
-}
-
-impl HitParticleParams {
-    fn for_gameplay_quality(quality: EffectQuality) -> Self {
-        Self {
-            extra_count: quality.hit_particle_count(4),
-            lifetime_scale: quality.hit_particle_lifetime_scale(),
-        }
-    }
+    slots: HitFxSlots,
 }
 
 impl ParticleEmitter {
@@ -357,40 +383,27 @@ impl ParticleEmitter {
                 ..Default::default()
             }),
             hide_particles,
+            slots: HitFxSlots::default(),
         };
         res.set_scale(scale);
         Ok(res)
     }
 
     pub fn emit_at(&mut self, pt: Vec2, rotation: f32, color: Color) {
-        self.emit_at_with_params(
-            pt,
-            rotation,
-            color,
-            HitParticleParams {
-                extra_count: 4,
-                lifetime_scale: 1.,
-            },
-        );
-    }
-
-    pub fn emit_at_with_params(&mut self, pt: Vec2, rotation: f32, color: Color, params: HitParticleParams) {
-        let emitter_lifetime = self.emitter.config.lifetime;
-        let square_lifetime = self.emitter_square.config.lifetime;
-        self.emitter.config.lifetime = emitter_lifetime * params.lifetime_scale;
-        self.emitter_square.config.lifetime = square_lifetime * params.lifetime_scale;
+        if !self.slots.try_occupy(pt, self.emitter.config.lifetime) {
+            return;
+        }
         self.emitter.config.initial_rotation = rotation;
         self.emitter.config.base_color = color;
         self.emitter.emit(pt, 1);
-        if !self.hide_particles && params.extra_count != 0 {
+        if !self.hide_particles {
             self.emitter_square.config.base_color = color;
-            self.emitter_square.emit(pt, params.extra_count);
+            self.emitter_square.emit(pt, 4);
         }
-        self.emitter.config.lifetime = emitter_lifetime;
-        self.emitter_square.config.lifetime = square_lifetime;
     }
 
     pub fn draw(&mut self, dt: f32) {
+        self.slots.tick(dt);
         self.emitter.draw(vec2(0., 0.), dt);
         self.emitter_square.draw(vec2(0., 0.), dt);
     }
@@ -441,6 +454,7 @@ pub struct Resource {
     pub extra_sfxs: SfxMap,
 
     pub chart_target: Option<MSRenderTarget>,
+    pub effect_target: Option<MSRenderTarget>,
     pub no_effect: bool,
 
     pub note_buffer: RefCell<NoteBuffer>,
@@ -561,6 +575,7 @@ impl Resource {
             extra_sfxs: SfxMap::new(),
 
             chart_target: None,
+            effect_target: None,
             no_effect,
 
             note_buffer: RefCell::new(NoteBuffer::default()),
@@ -579,54 +594,42 @@ impl Resource {
         }
         let pt = self.world_to_screen(Point::default());
         let pt = vec2(if self.config.flip_x() { -pt.x } else { pt.x }, -pt.y);
-        let rotation = if self.res_pack.info.hit_fx_rotate {
-            rotation.to_radians()
-        } else {
-            0.
-        };
-        // Lower quality levels reduce transparent overdraw from decorative hit particles.
-        self.emitter.emit_at_with_params(
-            pt,
-            rotation,
-            color,
-            HitParticleParams::for_gameplay_quality(self.config.effect_quality),
-        );
+        let rotation = if self.res_pack.info.hit_fx_rotate { rotation.to_radians() } else { 0. };
+        self.emitter.emit_at(pt, rotation, color);
     }
 
     pub fn update_size(&mut self, vp: (i32, i32, i32, i32)) -> bool {
-        let target_dim = if !self.no_effect && self.config.sample_count == 1 {
-            let scale = self.config.effect_quality_scale();
-            (
-                ((vp.2 as f32) * scale).round().max(1.) as u32,
-                ((vp.3 as f32) * scale).round().max(1.) as u32,
-            )
-        } else {
-            (vp.2 as u32, vp.3 as u32)
-        };
-        let target_ready = if !self.no_effect || self.config.sample_count != 1 {
+        let scale = self.config.effect_quality.effect_render_scale();
+        let need_chart = !self.no_effect || self.config.sample_count != 1 || self.config.fxaa;
+        let need_effect = !self.no_effect && scale < 1.;
+        let chart_dim = (vp.2.max(1) as u32, vp.3.max(1) as u32);
+        let effect_dim = (((vp.2 as f32) * scale).round().max(1.) as u32, ((vp.3 as f32) * scale).round().max(1.) as u32);
+        let chart_ready = if need_chart {
             self.chart_target
                 .as_ref()
-                .is_some_and(|target| target.texture_dim() == target_dim && target.samples() == self.config.sample_count)
+                .is_some_and(|target| target.texture_dim() == chart_dim && target.samples() == self.config.sample_count)
         } else {
             self.chart_target.is_none()
         };
-        if self.last_vp == vp && target_ready {
+        let effect_ready = if need_effect {
+            self.effect_target.as_ref().is_some_and(|target| target.texture_dim() == effect_dim)
+        } else {
+            self.effect_target.is_none()
+        };
+        if self.last_vp == vp && chart_ready && effect_ready {
             return false;
         }
         self.last_vp = vp;
-        if !self.no_effect || self.config.sample_count != 1 {
-            self.chart_target = Some(if self.config.sample_count == 1 {
-                MSRenderTarget::new_scaled(
-                    (vp.2 as u32, vp.3 as u32),
-                    target_dim,
-                    self.config.sample_count,
-                )
-            } else {
-                MSRenderTarget::new((vp.2 as u32, vp.3 as u32), self.config.sample_count)
-            });
+        self.chart_target = if need_chart {
+            Some(MSRenderTarget::new(chart_dim, self.config.sample_count))
         } else {
-            self.chart_target = None;
-        }
+            None
+        };
+        self.effect_target = if need_effect {
+            Some(MSRenderTarget::new_scaled(chart_dim, effect_dim, 1))
+        } else {
+            None
+        };
         fn viewport(aspect_ratio: f32, (x, y, w, h): (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
             let w = w as f32;
             let h = h as f32;
@@ -651,6 +654,12 @@ impl Resource {
             self.camera.viewport = Some(viewport(self.aspect_ratio, vp));
         };
         true
+    }
+
+    pub fn mapped_playfield_viewport(&self, target: &MSRenderTarget) -> (i32, i32, i32, i32) {
+        let cam = self.camera.viewport.unwrap_or(self.last_vp);
+        let rel = (cam.0 - self.last_vp.0, cam.1 - self.last_vp.1, cam.2, cam.3);
+        target.map_viewport(rel)
     }
 
     pub fn world_to_screen(&self, pt: Point) -> Point {

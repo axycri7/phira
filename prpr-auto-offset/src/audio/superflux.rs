@@ -167,6 +167,7 @@ pub struct Filterbank {
     /// Triangular filter weights: `[fft_bin][filter_band]`
     pub weights: Vec<Vec<f32>>,
     pub n_bands: usize,
+    band_weights: Vec<(usize, Vec<f32>)>,
 }
 
 impl Filterbank {
@@ -200,6 +201,7 @@ impl Filterbank {
         debug_assert!(n_bands >= 3, "cannot create filterbank with less than 3 frequencies");
 
         let mut weights = vec![vec![0.0f32; n_bands]; n_fft_bins];
+        let mut band_weights = Vec::with_capacity(n_bands);
 
         for band in 0..n_bands {
             let start = bins[band];
@@ -207,34 +209,39 @@ impl Filterbank {
             let stop = bins[band + 2];
 
             let height = if equal { 2.0 / (stop - start) as f32 } else { 1.0 };
+            let mut ws = Vec::with_capacity(stop - start);
 
             // Rising edge: start..mid
             let n_rise = mid - start;
             for (offset, w) in weights[start..mid].iter_mut().enumerate() {
-                w[band] = height * offset as f32 / n_rise as f32;
+                let val = height * offset as f32 / n_rise as f32;
+                w[band] = val;
+                ws.push(val);
             }
             // Falling edge: mid..stop
             let n_fall = stop - mid;
             for (offset, w) in weights[mid..stop].iter_mut().enumerate() {
-                w[band] = height * (n_fall - offset) as f32 / n_fall as f32;
+                let val = height * (n_fall - offset) as f32 / n_fall as f32;
+                w[band] = val;
+                ws.push(val);
             }
+            band_weights.push((start, ws));
         }
 
-        Filterbank { weights, n_bands }
+        Filterbank {
+            weights,
+            n_bands,
+            band_weights,
+        }
     }
 
     /// Apply filterbank to a **magnitude** spectrum, returning per-band
     /// energy (linear magnitude, not dB).
     pub fn apply(&self, magnitude_spectrum: &[f32]) -> Vec<f32> {
-        let mut bands = vec![0.0f32; self.n_bands];
-        for (b, w) in self.weights.iter().enumerate() {
-            // w is [band] at this FFT bin — sum up contributions per band
-            // weights layout: [fft_bin][band]
-            for band in 0..self.n_bands {
-                bands[band] += magnitude_spectrum[b] * w[band];
-            }
-        }
-        bands
+        self.band_weights
+            .iter()
+            .map(|(start, ws)| magnitude_spectrum[*start..*start + ws.len()].iter().zip(ws).map(|(&m, &w)| m * w).sum())
+            .collect()
     }
 }
 
@@ -283,25 +290,31 @@ pub fn compute_spectrogram(
 
     let spec_frames: Vec<Vec<f32>> = (0..num_frames)
         .into_par_iter()
-        .map(|frame_idx| {
-            let start = frame_idx * hop_size;
-            let mut windowed: Vec<f32> = samples[start..start + window_size].iter().zip(&window).map(|(&s, &w)| s * w).collect();
+        .map_init(
+            || (r2c.make_input_vec(), r2c.make_output_vec(), r2c.make_scratch_vec(), vec![0.0f32; window_size / 2 + 1]),
+            |(windowed, spectrum, scratch, magnitude), frame_idx| {
+                let start = frame_idx * hop_size;
+                for ((dst, &s), &w) in windowed.iter_mut().zip(&samples[start..start + window_size]).zip(&window) {
+                    *dst = s * w;
+                }
 
-            let mut spectrum = r2c.make_output_vec();
-            r2c.process(&mut windowed, &mut spectrum).unwrap();
+                r2c.process_with_scratch(windowed, spectrum, scratch).unwrap();
 
-            // Magnitude spectrum (not power)
-            let magnitude: Vec<f32> = spectrum.iter().map(|c| c.norm()).collect();
+                // Magnitude spectrum (not power)
+                for (dst, c) in magnitude.iter_mut().zip(spectrum.iter()) {
+                    *dst = c.norm();
+                }
 
-            // Apply filterbank → linear per-band energy
-            let mut bands = filterbank.apply(&magnitude);
+                // Apply filterbank → linear per-band energy
+                let mut bands = filterbank.apply(magnitude);
 
-            // Log scaling: log10(mul * X + add), matching Python defaults
-            for v in &mut bands {
-                *v = (mul * *v + add).log10();
-            }
-            bands
-        })
+                // Log scaling: log10(mul * X + add), matching Python defaults
+                for v in &mut bands {
+                    *v = (mul * *v + add).log10();
+                }
+                bands
+            },
+        )
         .collect();
 
     let frame_rate = sample_rate as f32 / hop_size as f32;
@@ -320,21 +333,19 @@ fn whiten_spectrogram(frames: &mut [Vec<f32>], window_frames: usize) {
     }
     let n_bands = frames[0].len();
 
+    let mut prefix = vec![0.0f64; n_frames + 1];
     for band in 0..n_bands {
-        // Compute local means
-        let mut smoothed = vec![0.0f32; n_frames];
-        for (t, s) in smoothed.iter_mut().enumerate() {
+        prefix[0] = 0.0;
+        for (t, frame) in frames.iter().enumerate() {
+            prefix[t + 1] = prefix[t] + frame[band] as f64;
+        }
+        for (t, frame) in frames.iter_mut().enumerate() {
             let lo = t.saturating_sub(half);
             let hi = (t + half).min(n_frames - 1);
-            let count = (hi - lo + 1) as f32;
-            let sum: f32 = frames[lo..=hi].iter().map(|f| f[band]).sum();
-            *s = sum / count;
-        }
-        // Subtract local mean from each frame
-        for t in 0..n_frames {
-            frames[t][band] -= smoothed[t];
+            let count = (hi - lo + 1) as f64;
+            let mean = ((prefix[hi + 1] - prefix[lo]) / count) as f32;
             // Clamp negative values to a small floor (onset is about INCREASE in energy)
-            frames[t][band] = frames[t][band].max(-120.0);
+            frame[band] = (frame[band] - mean).max(-120.0);
         }
     }
 }

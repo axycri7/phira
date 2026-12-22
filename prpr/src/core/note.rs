@@ -1,4 +1,4 @@
-use super::{chart::ChartSettings, BpmList, CtrlObject, JudgeLine, Matrix, Object, Point, Resource};
+use super::{chart::ChartSettings, CtrlObject, JudgeLine, Matrix, Object, Point, Resource};
 pub use crate::{
     config::Mods,
     judge::{HitSound, JudgeStatus, LIMIT_BAD},
@@ -50,15 +50,23 @@ pub struct Note {
 pub struct RenderConfig<'a> {
     pub settings: &'a ChartSettings,
     pub ctrl_obj: &'a mut CtrlObject,
+    pub has_ctrl: bool,
     pub line_height: f64,
     pub appear_before: f64,
     pub appear_before_time: Option<f64>,
     pub draw_below: bool,
     pub incline_sin: f32,
+    pub inv_aspect: f64,
+    pub mh_scale_ratio: f32,
+}
+
+#[inline]
+fn affine_mul_point(mat: &Matrix, x: f32, y: f32) -> Point {
+    Point::new(mat.m11 * x + mat.m12 * y + mat.m13, mat.m21 * x + mat.m22 * y + mat.m23)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_tex(res: &Resource, texture: Texture2D, order: i8, x: f32, y: f32, color: Color, mut params: DrawTextureParams, clip: bool) {
+fn draw_tex(res: &Resource, mat: &Matrix, texture: Texture2D, order: i8, x: f32, y: f32, color: Color, mut params: DrawTextureParams, clip: bool) {
     let Vec2 { x: w, y: h } = params.dest_size.unwrap();
     if h < 0. {
         return;
@@ -78,10 +86,10 @@ fn draw_tex(res: &Resource, texture: Texture2D, order: i8, x: f32, y: f32, color
         }
     }
     params.flip_y = true;
-    draw_tex_pts(res, texture, order, p, color, params);
+    draw_tex_pts(res, mat, texture, order, p, color, params);
 }
-fn draw_tex_pts(res: &Resource, texture: Texture2D, order: i8, p: [Point; 4], color: Color, params: DrawTextureParams) {
-    let mut p = p.map(|it| res.world_to_screen(it));
+fn draw_tex_pts(res: &Resource, mat: &Matrix, texture: Texture2D, order: i8, p: [Point; 4], color: Color, params: DrawTextureParams) {
+    let mut p = p.map(|it| affine_mul_point(mat, it.x, it.y));
     if p[0].x.min(p[1].x.min(p[2].x.min(p[3].x))) > 1.
         || p[0].x.max(p[1].x.max(p[2].x.max(p[3].x))) < -1.
         || p[0].y.min(p[1].y.min(p[2].y.min(p[3].y))) > 1.
@@ -112,10 +120,11 @@ fn draw_tex_pts(res: &Resource, texture: Texture2D, order: i8, p: [Point; 4], co
         .push_quad((order, texture.raw_miniquad_texture_handle().gl_internal_id()), vertices);
 }
 
-fn draw_center(res: &Resource, tex: Texture2D, order: i8, scale: f32, color: Color) {
+fn draw_center(res: &Resource, mat: &Matrix, tex: Texture2D, order: i8, scale: f32, color: Color) {
     let hf = vec2(scale, tex.height() * scale / tex.width());
     draw_tex(
         res,
+        mat,
         tex,
         order,
         -hf.x,
@@ -174,25 +183,34 @@ impl Note {
     }
 
     pub fn now_transform(&self, res: &Resource, ctrl_obj: &CtrlObject, base: f32, incline_sin: f32) -> Matrix {
-        let incline_val = 1. - incline_sin * (base * res.aspect_ratio + self.object.translation.1.now()) * RPE_HEIGHT / 2. / 360.;
         let mut tr = self.object.now_translation(res);
-        tr.x *= if matches!(self.kind, NoteKind::Hold { .. }) {
-            1.
-        } else {
-            incline_val * ctrl_obj.pos.now_opt().unwrap_or(1.)
-        };
+        if !matches!(self.kind, NoteKind::Hold { .. }) {
+            let incline_val = if incline_sin == 0. {
+                1.
+            } else {
+                1. - incline_sin * (base * res.aspect_ratio + self.object.translation.1.now()) * RPE_HEIGHT / 2. / 360.
+            };
+            tr.x *= incline_val * ctrl_obj.pos.now_opt().unwrap_or(1.);
+        }
         tr.y += base;
         let mut scale = self.object.scale.now_with_def(1.0, 1.0);
-        scale.x *= ctrl_obj.size.now_opt().unwrap_or(1.0);
+        let ctrl_size = ctrl_obj.size.now_opt().unwrap_or(1.0);
+        scale.x *= ctrl_size;
         if res.info.note_uniform_scale {
-            scale.y *= ctrl_obj.size.now_opt().unwrap_or(1.0);
+            scale.y *= ctrl_size;
         } else {
             scale.y = 1.0;
-        };
-        self.object.now_rotation().append_nonuniform_scaling(&scale).append_translation(&tr)
+        }
+        let rot = self.object.rotation.now();
+        if rot == 0. {
+            Matrix::new(scale.x, 0., tr.x, 0., scale.y, tr.y, 0., 0., 1.)
+        } else {
+            let (s, c) = rot.to_radians().sin_cos();
+            Matrix::new(scale.x * c, -scale.x * s, tr.x, scale.y * s, scale.y * c, tr.y, 0., 0., 1.)
+        }
     }
 
-    pub fn render(&self, res: &mut Resource, config: &mut RenderConfig, _bpm_list: &mut BpmList) {
+    pub fn render(&self, res: &mut Resource, config: &mut RenderConfig) {
         if matches!(self.judge, JudgeStatus::Judged) && !matches!(self.kind, NoteKind::Hold { .. }) {
             return;
         }
@@ -202,24 +220,29 @@ impl Note {
             }
         }
         let scale = (if res.config.double_hint && self.multiple_hint {
-            res.res_pack.note_style_mh.click.width() / res.res_pack.note_style.click.width()
+            config.mh_scale_ratio
         } else {
             1.0
         }) * res.note_width;
         let ctrl_obj = &mut config.ctrl_obj;
-        self.init_ctrl_obj(ctrl_obj, config.line_height);
+        let (ctrl_alpha, ctrl_y) = if config.has_ctrl {
+            self.init_ctrl_obj(ctrl_obj, config.line_height);
+            (ctrl_obj.alpha.now_opt().unwrap_or(1.), ctrl_obj.y.now_opt().unwrap_or(1.))
+        } else {
+            (1., 1.)
+        };
         let mut color = Color {
             a: self.object.now_alpha(),
             ..self.color
         };
-        color.a *= res.alpha * ctrl_obj.alpha.now_opt().unwrap_or(1.);
+        color.a *= res.alpha * ctrl_alpha;
         if color.a <= 0.001 {
             return;
         }
-        let spd = self.speed * ctrl_obj.y.now_opt().unwrap_or(1.) as f64;
+        let spd = self.speed * ctrl_y as f64;
 
-        let line_height = config.line_height / res.aspect_ratio as f64 * spd;
-        let height = self.height / res.aspect_ratio as f64 * spd;
+        let line_height = config.line_height * config.inv_aspect * spd;
+        let height = self.height * config.inv_aspect * spd;
 
         let base = height - line_height;
         let cover_base = if !config.settings.hold_partial_cover {
@@ -227,7 +250,7 @@ impl Note {
         } else {
             match self.kind {
                 NoteKind::Hold { end_time: _, end_height } => {
-                    let end_height = end_height / res.aspect_ratio as f64 * spd;
+                    let end_height = end_height * config.inv_aspect * spd;
                     end_height - line_height
                 }
                 _ => height - line_height,
@@ -253,7 +276,7 @@ impl Note {
         } else {
             1.
         };
-        let draw = |res: &mut Resource, tex: Texture2D| {
+        let draw = |res: &Resource, tex: Texture2D| {
             let mut color = color;
             if !config.draw_below {
                 let alpha = (self.time - res.time).min(0.) / FADEOUT_TIME + 1.;
@@ -263,96 +286,74 @@ impl Note {
             if color.a <= 0.001 {
                 return;
             }
-            res.with_model(self.now_transform(res, ctrl_obj, base as f32, config.incline_sin), |res| {
-                draw_center(res, tex, order, scale, color);
-            });
+            let mat = res.model_stack.last().unwrap() * self.now_transform(res, ctrl_obj, base as f32, config.incline_sin);
+            draw_center(res, &mat, tex, order, scale, color);
         };
         match self.kind {
             NoteKind::Click => {
                 draw(res, *style.click);
             }
             NoteKind::Hold { end_time, end_height } => {
-                res.with_model(self.now_transform(res, ctrl_obj, 0., 0.), |res| {
-                    let style = if res.config.double_hint && self.multiple_hint {
-                        &res.res_pack.note_style_mh
-                    } else {
-                        &res.res_pack.note_style
-                    };
-                    if matches!(self.judge, JudgeStatus::Judged) {
-                        // miss
-                        color.a *= 0.5;
-                    }
-                    if res.time >= end_time {
-                        return;
-                    }
-                    let end_height = end_height / res.aspect_ratio as f64 * spd;
-                    color.a *= mod_alpha as f32;
-                    if color.a <= 0.001 {
-                        return;
-                    }
+                if matches!(self.judge, JudgeStatus::Judged) {
+                    // miss
+                    color.a *= 0.5;
+                }
+                if res.time >= end_time {
+                    return;
+                }
+                let end_height = end_height * config.inv_aspect * spd;
+                color.a *= mod_alpha as f32;
+                if color.a <= 0.001 {
+                    return;
+                }
 
-                    let h = if self.time <= res.time { line_height } else { height };
-                    let bottom = (h - line_height) as f32;
-                    let top = (end_height - line_height) as f32;
-                    let tex = &style.hold;
-                    let ratio = style.hold_ratio();
-                    // body
-                    // TODO (end_height - height) is not always total height
-                    draw_tex(
-                        res,
-                        **(if res.res_pack.info.hold_repeat {
-                            style.hold_body.as_ref().unwrap()
-                        } else {
-                            tex
+                let mat = res.model_stack.last().unwrap() * self.now_transform(res, ctrl_obj, 0., 0.);
+                let h = if self.time <= res.time { line_height } else { height };
+                let bottom = (h - line_height) as f32;
+                let top = (end_height - line_height) as f32;
+                let tex = &style.hold;
+                let ratio = style.hold_ratio();
+                // body
+                // TODO (end_height - height) is not always total height
+                draw_tex(
+                    res,
+                    &mat,
+                    **(if res.res_pack.info.hold_repeat {
+                        style.hold_body.as_ref().unwrap()
+                    } else {
+                        tex
+                    }),
+                    order,
+                    -scale,
+                    bottom,
+                    color,
+                    DrawTextureParams {
+                        source: Some({
+                            if res.res_pack.info.hold_repeat {
+                                let hold_body = style.hold_body.as_ref().unwrap();
+                                let width = hold_body.width();
+                                let height = hold_body.height();
+                                Rect::new(0., 0., 1., (top - bottom) / scale / 2. * width / height)
+                            } else {
+                                style.hold_body_rect()
+                            }
                         }),
-                        order,
-                        -scale,
-                        bottom,
-                        color,
-                        DrawTextureParams {
-                            source: Some({
-                                if res.res_pack.info.hold_repeat {
-                                    let hold_body = style.hold_body.as_ref().unwrap();
-                                    let width = hold_body.width();
-                                    let height = hold_body.height();
-                                    Rect::new(0., 0., 1., (top - bottom) / scale / 2. * width / height)
-                                } else {
-                                    style.hold_body_rect()
-                                }
-                            }),
-                            dest_size: Some(vec2(scale * 2., top - bottom)),
-                            ..Default::default()
-                        },
-                        false,
-                    );
-                    // head
-                    if res.time < self.time || res.res_pack.info.hold_keep_head {
-                        let r = style.hold_head_rect();
-                        let hf = vec2(scale, r.h / r.w * scale * ratio);
-                        draw_tex(
-                            res,
-                            **tex,
-                            order,
-                            -scale,
-                            bottom - if res.res_pack.info.hold_compact { hf.y } else { hf.y * 2. },
-                            color,
-                            DrawTextureParams {
-                                source: Some(r),
-                                dest_size: Some(hf * 2.),
-                                ..Default::default()
-                            },
-                            false,
-                        );
-                    }
-                    // tail
-                    let r = style.hold_tail_rect();
+                        dest_size: Some(vec2(scale * 2., top - bottom)),
+                        ..Default::default()
+                    },
+                    false,
+                );
+                // head
+                if res.time < self.time || res.res_pack.info.hold_keep_head {
+                    let r = style.hold_head_rect();
                     let hf = vec2(scale, r.h / r.w * scale * ratio);
                     draw_tex(
                         res,
+                        &mat,
                         **tex,
                         order,
                         -scale,
-                        top - if res.res_pack.info.hold_compact { hf.y } else { 0. },
+                        bottom - if res.res_pack.info.hold_compact { hf.y } else { hf.y * 2. },
                         color,
                         DrawTextureParams {
                             source: Some(r),
@@ -361,7 +362,25 @@ impl Note {
                         },
                         false,
                     );
-                });
+                }
+                // tail
+                let r = style.hold_tail_rect();
+                let hf = vec2(scale, r.h / r.w * scale * ratio);
+                draw_tex(
+                    res,
+                    &mat,
+                    **tex,
+                    order,
+                    -scale,
+                    top - if res.res_pack.info.hold_compact { hf.y } else { 0. },
+                    color,
+                    DrawTextureParams {
+                        source: Some(r),
+                        dest_size: Some(hf * 2.),
+                        ..Default::default()
+                    },
+                    false,
+                );
             }
             NoteKind::Flick => {
                 draw(res, *style.flick);
@@ -384,25 +403,25 @@ impl BadNote {
         if res.time > self.time + BAD_TIME {
             return false;
         }
-        res.with_model(self.matrix, |res| {
-            let style = &res.res_pack.note_style;
-            let alpha = ((self.time - res.time).max(-1.) / BAD_TIME + 1.) as f32;
-            if alpha <= 0.001 {
-                return;
-            }
-            draw_center(
-                res,
-                match &self.kind {
-                    NoteKind::Click => *style.click,
-                    NoteKind::Drag => *style.drag,
-                    NoteKind::Flick => *style.flick,
-                    _ => unreachable!(),
-                },
-                self.kind.order(),
-                res.note_width,
-                Color::new(0.423529, 0.262745, 0.262745, alpha),
-            );
-        });
+        let style = &res.res_pack.note_style;
+        let alpha = ((self.time - res.time).max(-1.) / BAD_TIME + 1.) as f32;
+        if alpha <= 0.001 {
+            return true;
+        }
+        let mat = res.model_stack.last().unwrap() * self.matrix;
+        draw_center(
+            res,
+            &mat,
+            match &self.kind {
+                NoteKind::Click => *style.click,
+                NoteKind::Drag => *style.drag,
+                NoteKind::Flick => *style.flick,
+                _ => unreachable!(),
+            },
+            self.kind.order(),
+            res.note_width,
+            Color::new(0.423529, 0.262745, 0.262745, alpha),
+        );
         true
     }
 }

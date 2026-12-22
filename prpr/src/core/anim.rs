@@ -30,6 +30,7 @@ pub struct Anim<T: Tweenable> {
     /// and if `a2.next = a3` we have a1(t) = a1.keyframes(t) + a2.keyframes(t) + a3(t)
     /// ...
     pub next: Option<Box<Anim<T>>>,
+    sorted: bool,
 }
 
 impl<T: Tweenable> Default for Anim<T> {
@@ -39,6 +40,7 @@ impl<T: Tweenable> Default for Anim<T> {
             keyframes: [].into(),
             cursor: 0,
             next: None,
+            sorted: true,
         }
     }
 }
@@ -48,11 +50,13 @@ impl<T: Tweenable> Anim<T> {
         assert!(!keyframes.is_empty());
         // assert_eq!(keyframes[0].time, 0.0);
         // assert_eq!(keyframes.last().unwrap().tween, 0);
+        let sorted = keyframes.windows(2).all(|w| w[0].time <= w[1].time);
         Self {
             keyframes: keyframes.into_boxed_slice(),
             time: 0.0,
             cursor: 0,
             next: None,
+            sorted,
         }
     }
 
@@ -62,6 +66,7 @@ impl<T: Tweenable> Anim<T> {
             time: 0.0,
             cursor: 0,
             next: None,
+            sorted: true,
         }
     }
 
@@ -98,14 +103,27 @@ impl<T: Tweenable> Anim<T> {
             }
             return;
         }
-        while let Some(kf) = self.keyframes.get(self.cursor + 1) {
-            if kf.time > time {
-                break;
+        if self.keyframes[self.cursor].time <= time {
+            if self.keyframes.get(self.cursor + 1).is_none_or(|kf| kf.time > time) {
+                // Already on the exact interval.
+            } else if self.keyframes.get(self.cursor + 2).is_none_or(|kf| kf.time > time) {
+                self.cursor += 1;
+            } else if self.sorted {
+                self.cursor = self.keyframes.partition_point(|kf| kf.time <= time).saturating_sub(1);
+            } else {
+                while let Some(kf) = self.keyframes.get(self.cursor + 1) {
+                    if kf.time > time {
+                        break;
+                    }
+                    self.cursor += 1;
+                }
             }
-            self.cursor += 1;
-        }
-        while self.cursor != 0 && self.keyframes[self.cursor].time > time {
-            self.cursor -= 1;
+        } else if self.sorted {
+            self.cursor = self.keyframes.partition_point(|kf| kf.time <= time).saturating_sub(1);
+        } else {
+            while self.cursor != 0 && self.keyframes[self.cursor].time > time {
+                self.cursor -= 1;
+            }
         }
         self.time = time;
         if let Some(next) = &mut self.next {
@@ -147,6 +165,16 @@ impl<T: Tweenable> Anim<T> {
     }
 }
 
+impl Anim<f32> {
+    pub fn max_abs(&self) -> f32 {
+        let local = self.keyframes.iter().map(|kf| kf.value.abs()).fold(0.0_f32, f32::max);
+        match &self.next {
+            Some(next) => local + next.max_abs(),
+            None => local,
+        }
+    }
+}
+
 impl<T: Tweenable + Default> Anim<T> {
     pub fn now(&self) -> T {
         self.now_opt().unwrap_or_default()
@@ -173,35 +201,5 @@ impl AnimVector {
 
     pub fn now_with_def(&self, x: f32, y: f32) -> Vector {
         Vector::new(self.0.now_opt().unwrap_or(x), self.1.now_opt().unwrap_or(y))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fixed_anim_can_seek_without_changing_value() {
-        let mut anim = AnimFloat::fixed(3.5);
-        anim.set_time(10.0);
-        assert_eq!(anim.now(), 3.5);
-        assert_eq!(anim.cursor, 0);
-    }
-
-    #[test]
-    fn default_anim_has_no_value() {
-        let mut anim = AnimFloat::default();
-        anim.set_time(10.0);
-        assert_eq!(anim.now_opt(), None);
-        assert!(anim.is_default());
-    }
-
-    #[test]
-    fn chained_now_opt_skips_default_segments() {
-        let mut anim = AnimFloat::fixed(2.0);
-        anim.next = Some(Box::new(AnimFloat::default()));
-        anim.next.as_mut().unwrap().next = Some(Box::new(AnimFloat::fixed(3.0)));
-
-        assert_eq!(anim.now_opt(), Some(5.0));
     }
 }

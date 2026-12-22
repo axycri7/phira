@@ -1,6 +1,6 @@
 use super::Ui;
 use crate::{
-    core::{Matrix, Point, Vector},
+    core::{Matrix, Vector},
     ext::get_viewport,
 };
 use glyph_brush::{
@@ -153,7 +153,7 @@ impl<'a, 's, 'ui> DrawText<'a, 's, 'ui> {
 
         if !self.multiline {
             if self.max_width.is_none() {
-                let last = painter.brush.glyphs(section.clone()).last().cloned();
+                let last = painter.brush.glyphs(&section).last().cloned();
                 let width = last
                     .map(|glyph| glyph.glyph.position.x + painter.brush.fonts()[glyph.font_id].as_scaled(scale).h_advance(glyph.glyph.id))
                     .unwrap_or_default();
@@ -165,14 +165,16 @@ impl<'a, 's, 'ui> DrawText<'a, 's, 'ui> {
                 max: ab_glyph::Point { x: bounds.0, y: bounds.1 },
             };
             section.bounds.0 = f32::INFINITY;
-            let glyphs: Vec<_> = painter.brush.glyphs(section.clone()).cloned().collect();
-            let Some(last) = glyphs.last() else {
+            let last = painter.brush.glyphs(&section).last().cloned();
+            let Some(last) = last else {
                 return (section, (0., 0., 0., line_height));
             };
-            let end = |glyph: &SectionGlyph| glyph.glyph.position.x + painter.brush.fonts()[glyph.font_id].as_scaled(scale).h_advance(glyph.glyph.id);
-            if end(last) <= bounds.max.x {
-                return (section, (0., 0., end(last), line_height));
+            let last_end = last.glyph.position.x + painter.brush.fonts()[last.font_id].as_scaled(scale).h_advance(last.glyph.id);
+            if last_end <= bounds.max.x {
+                return (section, (0., 0., last_end, line_height));
             }
+            let glyphs: Vec<_> = painter.brush.glyphs(&section).cloned().collect();
+            let end = |glyph: &SectionGlyph| glyph.glyph.position.x + painter.brush.fonts()[glyph.font_id].as_scaled(scale).h_advance(glyph.glyph.id);
             let font = painter.brush.fonts()[0].as_scaled(scale);
             let id = font.glyph_id('…');
             let w = font.h_advance(id);
@@ -286,6 +288,8 @@ pub struct TextPainter {
     cache_texture: Texture2D,
     data_buffer: Vec<u8>,
     vertices_buffer: Vec<MyVertex>,
+    quad_vertices: Vec<Vertex>,
+    quad_indices: Vec<u16>,
 }
 
 impl TextPainter {
@@ -304,6 +308,8 @@ impl TextPainter {
             cache_texture,
             data_buffer: Vec::new(),
             vertices_buffer: Vec::new(),
+            quad_vertices: Vec::new(),
+            quad_indices: Vec::new(),
         }
     }
 
@@ -389,22 +395,31 @@ impl TextPainter {
         }
     }
 
-    fn transform(&self, vertex: &MyVertex, tr: Matrix) -> Vertex {
-        let pos = tr.transform_point(&Point::new(vertex.pos.0, vertex.pos.1));
-        Vertex::new(pos.x, pos.y, 0., vertex.uv.0, vertex.uv.1, vertex.color)
-    }
-
-    fn redraw(&self, tr: Matrix) {
+    fn redraw(&mut self, tr: Matrix) {
+        const MAX_QUADS: usize = 256;
         let gl = unsafe { get_internal_gl() }.quad_gl;
         gl.texture(Some(self.cache_texture));
-        for vertices in self.vertices_buffer.chunks_exact(4) {
-            let vertices = [
-                self.transform(&vertices[0], tr),
-                self.transform(&vertices[1], tr),
-                self.transform(&vertices[2], tr),
-                self.transform(&vertices[3], tr),
-            ];
-            gl.geometry(&vertices, &[0, 2, 3, 0, 1, 3]);
+        gl.draw_mode(DrawMode::Triangles);
+        for chunk in self.vertices_buffer.chunks(MAX_QUADS * 4) {
+            self.quad_vertices.clear();
+            self.quad_indices.clear();
+            for (q, vertices) in chunk.chunks_exact(4).enumerate() {
+                let base = (q * 4) as u16;
+                for v in vertices {
+                    self.quad_vertices.push(Vertex::new(
+                        tr.m11 * v.pos.0 + tr.m12 * v.pos.1 + tr.m13,
+                        tr.m21 * v.pos.0 + tr.m22 * v.pos.1 + tr.m23,
+                        0.,
+                        v.uv.0,
+                        v.uv.1,
+                        v.color,
+                    ));
+                }
+                self.quad_indices.extend_from_slice(&[base, base + 2, base + 3, base, base + 1, base + 3]);
+            }
+            if !self.quad_indices.is_empty() {
+                gl.geometry(&self.quad_vertices, &self.quad_indices);
+            }
         }
     }
 }

@@ -51,11 +51,18 @@ item-chart-debug = Linien-ID anzeigen
 item-chart-debug-sub = IDs und Ausrichtung der Linien anzeigen
 item-touch-debug = Berührungspunkte anzeigen
 item-touch-debug-sub = Zeigt die Nutzer-Touchpunkte an
+item-export-logs = Protokolle exportieren
+item-export-logs-sub = Protokolle der letzten sieben Tage als ZIP-Archiv für Fehlerberichte exportieren
+item-export-logs-button = Exportieren
+log-exporting = Protokolle werden exportiert…
+log-export-failed = Protokolle konnten nicht exportiert werden
 load-cali-failed = Kalibrierungs-Audio konnte nicht geladen werden
 about-content =
     Phira v{ $version }
 
     Phira ist ein nicht-kommerzielles, von der Community getragenes Rhythmusspiel, dessen Gameplay auf Phigros basiert und das mit Rust entwickelt wurde.
+
+    Dies ist ein inoffizielles Projekt von Spielern und steht in keinerlei Lizenz-, Kooperations- oder Betriebsbeziehung zu Pigeon Games Co., Ltd. oder zum offiziellen Phigros-Team.
 
     Bilibili-Konto: @Phira官方
     QQ-Kanal: r48eajexth

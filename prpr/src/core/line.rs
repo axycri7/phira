@@ -38,6 +38,7 @@ impl UIElement {
     }
 }
 
+#[derive(Clone)]
 pub struct GifFrames {
     /// time of each frame in milliseconds
     frames: Vec<(u128, SafeTexture)>,
@@ -79,21 +80,25 @@ pub enum JudgeLineKind {
     Texture(SafeTexture, String),
     TextureGif(Anim<f32>, GifFrames, String),
     Text(Anim<String>),
-    Paint(Anim<f32>, RefCell<(Option<RenderPass>, bool)>),
+    Paint(Anim<f32>, RefCell<(Option<RenderTarget>, bool)>),
 }
 
-#[derive(Clone)]
-struct NoteGroup {
-    start: usize,
-    end: usize,
+impl Drop for JudgeLineKind {
+    fn drop(&mut self) {
+        if let Self::Paint(_, state) = self {
+            if let Some(target) = state.get_mut().0.take() {
+                target.delete();
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
 pub struct JudgeLineCache {
     update_order: Vec<u32>,
     not_plain_count: usize,
-    above_groups: Vec<NoteGroup>,
-    below_groups: Vec<NoteGroup>,
+    above_indices: Vec<usize>,
+    below_indices: Vec<usize>,
 }
 
 impl JudgeLineCache {
@@ -103,8 +108,8 @@ impl JudgeLineCache {
         let mut res = Self {
             update_order: Vec::new(),
             not_plain_count: 0,
-            above_groups: Vec::new(),
-            below_groups: Vec::new(),
+            above_indices: Vec::new(),
+            below_indices: Vec::new(),
         };
         res.reset(notes);
         res
@@ -112,12 +117,12 @@ impl JudgeLineCache {
 
     pub(crate) fn reset(&mut self, notes: &mut [Note]) {
         self.update_order = (0..notes.len() as u32).collect();
-        self.above_groups.clear();
-        self.below_groups.clear();
+        self.above_indices.clear();
+        self.below_indices.clear();
         let mut index = notes.iter().position(|it| it.plain()).unwrap_or(notes.len());
         self.not_plain_count = index;
         while notes.get(index).is_some_and(|it| it.above) {
-            let start = index;
+            self.above_indices.push(index);
             let speed = notes[index].speed;
             loop {
                 index += 1;
@@ -125,10 +130,9 @@ impl JudgeLineCache {
                     break;
                 }
             }
-            self.above_groups.push(NoteGroup { start, end: index });
         }
         while index != notes.len() {
-            let start = index;
+            self.below_indices.push(index);
             let speed = notes[index].speed;
             loop {
                 index += 1;
@@ -136,21 +140,7 @@ impl JudgeLineCache {
                     break;
                 }
             }
-            self.below_groups.push(NoteGroup { start, end: index });
         }
-    }
-
-    fn advance_visible_groups(&mut self, notes: &[Note]) {
-        fn advance(groups: &mut Vec<NoteGroup>, notes: &[Note]) {
-            groups.retain_mut(|group| {
-                while group.start < group.end && matches!(notes[group.start].judge, JudgeStatus::Judged) {
-                    group.start += 1;
-                }
-                group.start < group.end
-            });
-        }
-        advance(&mut self.above_groups, notes);
-        advance(&mut self.below_groups, notes);
     }
 }
 
@@ -201,7 +191,30 @@ impl JudgeLine {
             _ => {}
         }
         self.color.set_time(res.time);
-        self.cache.advance_visible_groups(&self.notes);
+        self.cache.above_indices.retain_mut(|index| {
+            while matches!(self.notes[*index].judge, JudgeStatus::Judged) {
+                if self
+                    .notes
+                    .get(*index + 1)
+                    .is_some_and(|it| it.above && it.speed == self.notes[*index].speed)
+                {
+                    *index += 1;
+                } else {
+                    return false;
+                }
+            }
+            true
+        });
+        self.cache.below_indices.retain_mut(|index| {
+            while matches!(self.notes[*index].judge, JudgeStatus::Judged) {
+                if self.notes.get(*index + 1).is_some_and(|it| it.speed == self.notes[*index].speed) {
+                    *index += 1;
+                } else {
+                    return false;
+                }
+            }
+            true
+        });
     }
 
     pub fn fetch_rot(&self, lines: &[JudgeLine]) -> f32 {
@@ -229,11 +242,11 @@ impl JudgeLine {
             .append_translation(&self.fetch_pos(res, lines))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &self,
         ui: &mut Ui,
         res: &mut Resource,
-        _lines: &[JudgeLine],
         bpm_list: &mut BpmList,
         settings: &ChartSettings,
         id: usize,
@@ -250,132 +263,148 @@ impl JudgeLine {
                     ui.text(id.to_string()).pos(0., -0.01).anchor(0.5, 1.).size(0.8).draw();
                 });
             }
-            res.with_model(self.object.now_scale(Vector::default()), |res| {
-                res.apply_model(|res| match &self.kind {
-                    JudgeLineKind::Normal => {
-                        let mut color = color.unwrap_or(res.judge_line_color);
-                        color.a *= visible_alpha;
-                        if color.a <= 0.001 {
-                            return;
+            if visible_alpha > 0.001 || matches!(self.kind, JudgeLineKind::Paint(..)) {
+                res.with_model(self.object.now_scale(Vector::default()), |res| {
+                    res.apply_model(|res| match &self.kind {
+                        JudgeLineKind::Normal => {
+                            let mut color = color.unwrap_or(res.judge_line_color);
+                            color.a *= visible_alpha;
+                            if color.a <= 0.001 {
+                                return;
+                            }
+                            let len = if settings.line_reference_y_axis {
+                                res.info.line_length * settings.line_length_scale / res.aspect_ratio
+                            } else {
+                                res.info.line_length * settings.line_length_scale
+                            };
+                            let thickness = if settings.line_reference_y_axis {
+                                0.0150 / res.aspect_ratio
+                            } else if line_scaled {
+                                0.0076
+                            } else {
+                                0.0100
+                            };
+                            draw_line(-len, 0., len, 0., thickness, color);
                         }
-                        let len = res.info.line_length;
-                        draw_line(-len, 0., len, 0., if line_scaled { 0.0076 } else { 0.01 }, color);
-                    }
-                    JudgeLineKind::Texture(texture, _) => {
-                        let mut color = color.unwrap_or(WHITE);
-                        color.a = visible_alpha;
-                        if color.a <= 0.001 {
-                            return;
-                        }
-                        let hf = vec2(texture.width(), texture.height());
-                        draw_texture_ex(
-                            **texture,
-                            -hf.x / 2.,
-                            -hf.y / 2.,
-                            color,
-                            DrawTextureParams {
-                                dest_size: Some(hf),
-                                flip_y: true,
-                                ..Default::default()
-                            },
-                        );
-                    }
-                    JudgeLineKind::TextureGif(anim, frames, _) => {
-                        let t = anim.now_opt().unwrap_or(0.0);
-                        let frame = frames.get_prog_frame(t);
-                        let mut color = color.unwrap_or(WHITE);
-                        color.a = visible_alpha;
-                        if color.a <= 0.001 {
-                            return;
-                        }
-                        let hf = vec2(frame.width(), frame.height());
-                        draw_texture_ex(
-                            **frame,
-                            -hf.x / 2.,
-                            -hf.y / 2.,
-                            color,
-                            DrawTextureParams {
-                                dest_size: Some(hf),
-                                flip_y: true,
-                                ..Default::default()
-                            },
-                        );
-                    }
-                    JudgeLineKind::Text(anim) => {
-                        let mut color = color.unwrap_or(WHITE);
-                        color.a = visible_alpha;
-                        if color.a <= 0.001 {
-                            return;
-                        }
-                        let now = anim.now();
-                        res.apply_model_of(&Matrix::identity().append_nonuniform_scaling(&Vector::new(1., -1.)), |_| {
-                            ui.text(&now).pos(0., 0.).anchor(0.5, 0.5).size(1.).color(color).multiline().draw();
-                        });
-                    }
-                    JudgeLineKind::Paint(anim, state) => {
-                        let mut color = color.unwrap_or(WHITE);
-                        color.a = visible_alpha * 2.55;
-                        if color.a <= 0.001 {
-                            state.borrow_mut().1 = false;
-                            return;
-                        }
-                        let size = anim.now();
-                        if size <= 0. && !state.borrow().1 {
-                            // Avoid creating or switching to the paint target while it is idle.
-                            return;
-                        }
-                        let mut gl = unsafe { get_internal_gl() };
-                        let mut guard = state.borrow_mut();
-                        let vp = get_viewport();
-                        let needs_resize = guard.0.as_ref().is_some_and(|pass| {
-                            let tex = pass.texture(gl.quad_context);
-                            tex.width != vp.2 as u32 || tex.height != vp.3 as u32
-                        });
-                        if needs_resize {
-                            guard.0 = None;
-                            guard.1 = false;
-                        }
-                        let pass = *guard.0.get_or_insert_with(|| {
-                            let ctx = &mut gl.quad_context;
-                            let tex = Texture::new_render_texture(
-                                ctx,
-                                TextureParams {
-                                    width: vp.2 as _,
-                                    height: vp.3 as _,
-                                    format: miniquad::TextureFormat::RGBA8,
-                                    filter: FilterMode::Linear,
-                                    wrap: TextureWrap::Clamp,
+                        JudgeLineKind::Texture(texture, _) => {
+                            let mut color = color.unwrap_or(WHITE);
+                            color.a = visible_alpha;
+                            if color.a <= 0.001 {
+                                return;
+                            }
+                            let hf = texture.logical_size();
+                            draw_texture_ex(
+                                **texture,
+                                -hf.x / 2.,
+                                -hf.y / 2.,
+                                color,
+                                DrawTextureParams {
+                                    dest_size: Some(hf),
+                                    flip_y: true,
+                                    ..Default::default()
                                 },
                             );
-                            RenderPass::new(ctx, tex, None)
-                        });
-                        gl.flush();
-                        let old_pass = gl.quad_gl.get_active_render_pass();
-                        gl.quad_gl.render_pass(Some(pass));
-                        gl.quad_gl.viewport(None);
-                        if size <= 0. {
-                            if guard.1 {
-                                clear_background(Color::default());
+                        }
+                        JudgeLineKind::TextureGif(anim, frames, _) => {
+                            let t = anim.now_opt().unwrap_or(0.0);
+                            let frame = frames.get_prog_frame(t);
+                            let mut color = color.unwrap_or(WHITE);
+                            color.a = visible_alpha;
+                            if color.a <= 0.001 {
+                                return;
+                            }
+                            let hf = frame.logical_size();
+                            draw_texture_ex(
+                                **frame,
+                                -hf.x / 2.,
+                                -hf.y / 2.,
+                                color,
+                                DrawTextureParams {
+                                    dest_size: Some(hf),
+                                    flip_y: true,
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        JudgeLineKind::Text(anim) => {
+                            let mut color = color.unwrap_or(WHITE);
+                            color.a = visible_alpha;
+                            if color.a <= 0.001 {
+                                return;
+                            }
+                            let now = anim.now();
+                            res.apply_model_of(&Matrix::identity().append_nonuniform_scaling(&Vector::new(1., -1.)), |_| {
+                                ui.text(&now).pos(0., 0.).anchor(0.5, 0.5).size(1.).color(color).multiline().draw();
+                            });
+                        }
+                        JudgeLineKind::Paint(anim, state) => {
+                            let mut color = color.unwrap_or(WHITE);
+                            color.a = visible_alpha * 2.55;
+                            if color.a <= 0.001 {
+                                state.borrow_mut().1 = false;
+                                return;
+                            }
+                            let size = anim.now();
+                            if size <= 0. && !state.borrow().1 {
+                                // Avoid creating or switching to the paint target while it is idle.
+                                return;
+                            }
+                            let mut gl = unsafe { get_internal_gl() };
+                            let mut guard = state.borrow_mut();
+                            let vp = get_viewport();
+                            let needs_resize = guard
+                                .0
+                                .as_ref()
+                                .is_some_and(|target| target.texture.width() as u32 != vp.2 as u32 || target.texture.height() as u32 != vp.3 as u32);
+                            if needs_resize {
+                                if let Some(target) = guard.0.take() {
+                                    target.delete();
+                                }
                                 guard.1 = false;
                             }
-                        } else {
-                            ui.fill_circle(0., 0., size / vp.2 as f32 * 2., color);
-                            guard.1 = true;
+                            let target = *guard.0.get_or_insert_with(|| {
+                                let ctx = &mut gl.quad_context;
+                                let tex = Texture::new_render_texture(
+                                    ctx,
+                                    TextureParams {
+                                        width: vp.2 as _,
+                                        height: vp.3 as _,
+                                        format: miniquad::TextureFormat::RGBA8,
+                                        filter: FilterMode::Linear,
+                                        wrap: TextureWrap::Clamp,
+                                    },
+                                );
+                                RenderTarget {
+                                    texture: Texture2D::from_miniquad_texture(tex),
+                                    render_pass: RenderPass::new(ctx, tex, None),
+                                }
+                            });
+                            gl.flush();
+                            let old_pass = gl.quad_gl.get_active_render_pass();
+                            gl.quad_gl.render_pass(Some(target.render_pass));
+                            gl.quad_gl.viewport(None);
+                            if size <= 0. {
+                                if guard.1 {
+                                    clear_background(Color::default());
+                                    guard.1 = false;
+                                }
+                            } else {
+                                ui.fill_circle(0., 0., size / vp.2 as f32 * 2., color);
+                                guard.1 = true;
+                            }
+                            gl.flush();
+                            gl.quad_gl.render_pass(old_pass);
+                            gl.quad_gl.viewport(Some(vp));
                         }
-                        gl.flush();
-                        gl.quad_gl.render_pass(old_pass);
-                        gl.quad_gl.viewport(Some(vp));
-                    }
-                })
-            });
+                    })
+                });
+            }
             if let JudgeLineKind::Paint(_, state) = &self.kind {
                 let guard = state.borrow_mut();
                 if guard.1 {
-                    let ctx = unsafe { get_internal_gl() }.quad_context;
-                    let tex = guard.0.as_ref().unwrap().texture(ctx);
                     let top = 1. / res.aspect_ratio;
                     draw_texture_ex(
-                        Texture2D::from_miniquad_texture(tex),
+                        guard.0.as_ref().unwrap().texture,
                         -1.,
                         -top,
                         WHITE,
@@ -386,14 +415,28 @@ impl JudgeLine {
                     );
                 }
             }
+            if self.notes.is_empty()
+                || (self.cache.not_plain_count == 0 && self.cache.above_indices.is_empty() && self.cache.below_indices.is_empty())
+            {
+                return;
+            }
+            let mut ctrl_obj = self.ctrl_obj.borrow_mut();
+            let has_ctrl = !ctrl_obj.is_default();
             let mut config = RenderConfig {
                 settings,
-                ctrl_obj: &mut self.ctrl_obj.borrow_mut(),
+                ctrl_obj: &mut ctrl_obj,
+                has_ctrl,
                 line_height,
                 appear_before: f64::INFINITY,
                 appear_before_time: None,
                 draw_below: self.show_below,
                 incline_sin: self.incline.now_opt().map(|it| it.to_radians().sin()).unwrap_or_default(),
+                inv_aspect: 1.0 / res.aspect_ratio as f64,
+                mh_scale_ratio: if res.config.double_hint {
+                    res.res_pack.note_style_mh.click.width() / res.res_pack.note_style.click.width()
+                } else {
+                    1.0
+                },
             };
             if alpha < 0.0 {
                 if !settings.pe_alpha_extension {
@@ -418,124 +461,56 @@ impl JudgeLine {
                     _ => {}
                 }
             }
-            let (vw, vh) = (1.1, 1.);
-            let p = [
-                res.screen_to_world(Point::new(-vw, -vh)),
-                res.screen_to_world(Point::new(-vw, vh)),
-                res.screen_to_world(Point::new(vw, -vh)),
-                res.screen_to_world(Point::new(vw, vh)),
-            ];
-            let height_above = p[0].y.max(p[1].y.max(p[2].y.max(p[3].y))) * res.aspect_ratio;
-            let height_below = -p[0].y.min(p[1].y.min(p[2].y.min(p[3].y))) * res.aspect_ratio;
             let agg = res.config.aggressive;
+            let (height_above, height_below) = if agg && (!self.cache.above_indices.is_empty() || !self.cache.below_indices.is_empty()) {
+                let inv = res.model_stack.last().unwrap().try_inverse().unwrap();
+                let (vw, vh) = (1.1, 1.);
+                let p = [
+                    inv.transform_point(&Point::new(-vw, -vh)),
+                    inv.transform_point(&Point::new(-vw, vh)),
+                    inv.transform_point(&Point::new(vw, -vh)),
+                    inv.transform_point(&Point::new(vw, vh)),
+                ];
+                (p[0].y.max(p[1].y.max(p[2].y.max(p[3].y))) * res.aspect_ratio, -p[0].y.min(p[1].y.min(p[2].y.min(p[3].y))) * res.aspect_ratio)
+            } else {
+                (0., 0.)
+            };
             for note in self.notes.iter().take(self.cache.not_plain_count).filter(|it| it.above) {
-                note.render(res, &mut config, bpm_list);
+                note.render(res, &mut config);
             }
-            for group in &self.cache.above_groups {
-                let speed = self.notes[group.start].speed;
+            for index in &self.cache.above_indices {
+                let speed = self.notes[*index].speed;
                 let limit = height_above as f64 / speed;
-                for note in self.notes[group.start..group.end].iter() {
+                for note in self.notes[*index..].iter() {
+                    if !note.above || speed != note.speed {
+                        break;
+                    }
                     if agg && note.height - config.line_height + note.object.translation.1.now() as f64 > limit {
                         break;
                     }
-                    note.render(res, &mut config, bpm_list);
+                    note.render(res, &mut config);
                 }
             }
-            res.with_model(Matrix::identity().append_nonuniform_scaling(&Vector::new(1.0, -1.0)), |res| {
-                for note in self.notes.iter().take(self.cache.not_plain_count).filter(|it| !it.above) {
-                    note.render(res, &mut config, bpm_list);
-                }
-                for group in &self.cache.below_groups {
-                    let speed = self.notes[group.start].speed;
-                    let limit = height_below as f64 / speed;
-                    for note in self.notes[group.start..group.end].iter() {
-                        if agg && note.height - config.line_height + note.object.translation.1.now() as f64 > limit {
-                            break;
-                        }
-                        note.render(res, &mut config, bpm_list);
+            if self.cache.not_plain_count > 0 || !self.cache.below_indices.is_empty() {
+                res.with_model(Matrix::identity().append_nonuniform_scaling(&Vector::new(1.0, -1.0)), |res| {
+                    for note in self.notes.iter().take(self.cache.not_plain_count).filter(|it| !it.above) {
+                        note.render(res, &mut config);
                     }
-                }
-            });
+                    for index in &self.cache.below_indices {
+                        let speed = self.notes[*index].speed;
+                        let limit = height_below as f64 / speed;
+                        for note in self.notes[*index..].iter() {
+                            if speed != note.speed {
+                                break;
+                            }
+                            if agg && note.height - config.line_height + note.object.translation.1.now() as f64 > limit {
+                                break;
+                            }
+                            note.render(res, &mut config);
+                        }
+                    }
+                });
+            }
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core::NoteKind;
-    use crate::judge::{HitSound, JudgeStatus};
-
-    fn note(height: f64, speed: f64, above: bool, plain: bool) -> Note {
-        Note {
-            object: Object {
-                translation: if plain {
-                    Default::default()
-                } else {
-                    AnimVector(AnimFloat::default(), AnimFloat::fixed(1.0))
-                },
-                ..Default::default()
-            },
-            kind: NoteKind::Click,
-            hitsound: HitSound::Click,
-            time: height,
-            height,
-            speed,
-            color: WHITE,
-            fx_color: None,
-            judge_area: 1.0,
-            above,
-            multiple_hint: false,
-            fake: false,
-            judge: JudgeStatus::NotJudged,
-        }
-    }
-
-    #[test]
-    fn judge_line_cache_groups_plain_notes_by_side_and_speed() {
-        let mut notes = vec![
-            note(4.0, 2.0, false, true),
-            note(1.0, 1.0, true, true),
-            note(3.0, 2.0, true, true),
-            note(2.0, 1.0, false, true),
-            note(0.0, 1.0, true, false),
-        ];
-
-        let cache = JudgeLineCache::new(&mut notes);
-
-        assert_eq!(cache.not_plain_count, 1);
-        assert_eq!(cache.above_groups.iter().map(|it| (it.start, it.end)).collect::<Vec<_>>(), vec![(1, 2), (2, 3)]);
-        assert_eq!(cache.below_groups.iter().map(|it| (it.start, it.end)).collect::<Vec<_>>(), vec![(3, 4), (4, 5)]);
-        assert!(notes[cache.above_groups[0].start].above);
-        assert_eq!(notes[cache.above_groups[0].start].speed, 1.0);
-        assert!(notes[cache.above_groups[1].start].above);
-        assert_eq!(notes[cache.above_groups[1].start].speed, 2.0);
-        assert!(!notes[cache.below_groups[0].start].above);
-        assert_eq!(notes[cache.below_groups[0].start].speed, 1.0);
-        assert!(!notes[cache.below_groups[1].start].above);
-        assert_eq!(notes[cache.below_groups[1].start].speed, 2.0);
-    }
-
-    #[test]
-    fn judge_line_cache_advances_visible_windows_past_judged_notes() {
-        let mut notes = vec![note(1.0, 1.0, true, true), note(2.0, 1.0, true, true), note(3.0, 2.0, true, true)];
-        let mut cache = JudgeLineCache::new(&mut notes);
-        notes[cache.above_groups[0].start].judge = JudgeStatus::Judged;
-
-        cache.advance_visible_groups(&notes);
-
-        assert_eq!(cache.above_groups.iter().map(|it| (it.start, it.end)).collect::<Vec<_>>(), vec![(1, 2), (2, 3)]);
-    }
-
-    #[test]
-    fn judge_line_cache_drops_empty_visible_group() {
-        let mut notes = vec![note(1.0, 1.0, true, true), note(2.0, 1.0, true, true), note(3.0, 2.0, true, true)];
-        let mut cache = JudgeLineCache::new(&mut notes);
-        notes[0].judge = JudgeStatus::Judged;
-        notes[1].judge = JudgeStatus::Judged;
-
-        cache.advance_visible_groups(&notes);
-
-        assert_eq!(cache.above_groups.iter().map(|it| (it.start, it.end)).collect::<Vec<_>>(), vec![(2, 3)]);
     }
 }

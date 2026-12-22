@@ -19,6 +19,7 @@ use prpr::{
     ui::{button_hit, button_hit_large, DRectButton, LongTouchState, Scroll, Ui},
 };
 use std::{
+    borrow::Cow,
     ops::Range,
     path::Path,
     sync::{
@@ -28,6 +29,27 @@ use std::{
 };
 
 pub static NEED_UPDATE: AtomicBool = AtomicBool::new(false);
+
+/// Deletes a local chart from disk and from `Data::charts`, then marks the chart
+/// list for refresh.
+///
+/// Idempotent: a chart that has already been removed (or was never on disk) is
+/// simply skipped.
+pub fn delete_local_chart(path: &str) -> Result<()> {
+    let chart_dir = format!("{}/{}", dir::charts()?, path);
+    if Path::new(&chart_dir).exists() {
+        std::fs::remove_dir_all(chart_dir)?;
+    }
+    {
+        let data = get_data_mut();
+        if let Some(index) = data.find_chart_by_path(path) {
+            data.charts.remove(index);
+        }
+    }
+    save_data()?;
+    NEED_UPDATE.store(true, Ordering::SeqCst);
+    Ok(())
+}
 
 const CHART_PADDING: f32 = 0.013;
 const BACK_FADE_IN_TIME: f32 = 0.2;
@@ -102,6 +124,7 @@ pub struct ChartsView {
     pub clicked_special: bool,
 
     pub allow_edit: bool,
+    pub allow_multi_select: bool,
     editing_chart: Option<usize>,
     chart_menu: Popup,
     need_show_chart_menu: bool,
@@ -133,6 +156,7 @@ impl ChartsView {
             clicked_special: false,
 
             allow_edit: false,
+            allow_multi_select: true,
             editing_chart: None,
             chart_menu: Popup::new(),
             need_show_chart_menu: false,
@@ -305,7 +329,7 @@ impl ChartsView {
                         });
                         return Ok(true);
                     }
-                    if self.multi_select.is_none() && item.btn.long_touch(touch, t, &mut item.long_touch) {
+                    if self.allow_multi_select && self.multi_select.is_none() && item.btn.long_touch(touch, t, &mut item.long_touch) {
                         self.scroll.y_scroller.halt();
                         self.editing_chart = Some(id);
                         let mut options = vec![tl!("select").into_owned()];
@@ -356,7 +380,7 @@ impl ChartsView {
         let refreshed = self.can_refresh && self.scroll.y_scroller.pulled;
         self.chart_menu.update(t);
         self.scroll.update(t);
-        if self.multi_select.is_none() {
+        if self.allow_multi_select && self.multi_select.is_none() {
             if let Some(charts) = &mut self.charts {
                 for (id, item) in charts.iter_mut().enumerate() {
                     if item.chart.is_some() && item.btn.update_long_touch(t, &mut item.long_touch) {
@@ -412,23 +436,10 @@ impl ChartsView {
             transit.chart.illu.settle(t);
             if t > transit.start_time + transit_time().unwrap_or_default() {
                 if transit.back {
-                    if transit.delete {
-                        let data = get_data_mut();
-                        let item = &self.charts.as_ref().unwrap()[transit.id as usize];
-                        let path = if let Some(path) = &item.chart.as_ref().unwrap().local_path {
-                            path.clone()
-                        } else {
-                            format!("download/{}", item.chart.as_ref().unwrap().info.id.unwrap())
-                        };
-                        std::fs::remove_dir_all(format!("{}/{path}", dir::charts()?))?;
-
-                        if let Some(chart) = data.find_chart_by_path(path.as_str()) {
-                            data.charts.remove(chart);
-                        }
-
-                        save_data()?;
-                        NEED_UPDATE.store(true, Ordering::SeqCst);
-                    } else {
+                    // On delete, SongScene has already removed the chart and
+                    // the list may have been reloaded since, so `transit.id`
+                    // no longer reliably points at the deleted item.
+                    if !transit.delete {
                         self.back_fade_in = Some((transit.id, t));
                     }
                     self.transit = None;
@@ -529,11 +540,11 @@ impl ChartsView {
                                     ui.fill_path(&path, (semi_black(0.4 * c.a), (0., 0.), semi_black(0.8 * c.a), (0., ch)));
 
                                     let info = &chart.info;
-                                    let mut level = info.level.clone();
-                                    if !level.contains("Lv.") {
-                                        use std::fmt::Write;
-                                        write!(&mut level, " Lv.{}", info.difficulty as i32).unwrap();
-                                    }
+                                    let level: Cow<'_, str> = if info.level.contains("Lv.") {
+                                        Cow::Borrowed(&info.level)
+                                    } else {
+                                        Cow::Owned(format!("{} Lv.{}", info.level, info.difficulty as i32))
+                                    };
                                     let mut t = ui
                                         .text(level)
                                         .pos(r.right() - 0.016, r.y + 0.016)
@@ -558,7 +569,8 @@ impl ChartsView {
                                         .color(c)
                                         .draw();
                                     if let Some(symbol) = item.symbol {
-                                        ui.text(symbol.to_string())
+                                        let mut buf = [0u8; 4];
+                                        ui.text(&*symbol.encode_utf8(&mut buf))
                                             .pos(r.x + 0.01, r.y + 0.01)
                                             .size(0.8 * r.w / cw)
                                             .color(c)

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# build_android.sh — build phira for Android
+# build_android.sh — build phira for Android on an arm64 Mac using Docker
 # Usage:
 #   ./build_android.sh                        # build arm64 .so + repack + sign APK (default)
 #   SIGN_APK=0 ./build_android.sh             # build .so only

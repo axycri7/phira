@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     ops::DerefMut,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{atomic::Ordering, Arc},
 };
 use tracing::{debug, warn};
@@ -99,10 +99,24 @@ fn default_anys_gateway() -> String {
     "https://anys.mivik.moe".to_string()
 }
 
+/// How the current session was signed in. On HYKB builds this decides which
+/// anti-addiction check covers a restored session: a HYKB login is covered by
+/// the HYKB login SDK's own enforcement, an email login by the GTS SDK.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LoginSource {
+    Email,
+    Hykb,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Data {
     pub me: Option<User>,
+    /// Source of the current session. `None` means logged out, or data written
+    /// by an older version: the anti-addiction check then tries to restore the
+    /// HYKB session first and falls back to GTS.
+    pub login_source: Option<LoginSource>,
     pub charts: Vec<LocalChart>,
     pub local_records: HashMap<String, Option<SimpleRecord>>,
     pub config: Config,
@@ -172,12 +186,6 @@ impl Data {
             *entry = (*entry + 1).min(MAX_IMPORT_RETRIES);
         }
 
-        struct ImportCandidate {
-            path: PathBuf,
-            local_path: String,
-            id: Option<i32>,
-        }
-
         let collections = dir::collections()?;
         for col in self.collections_legacy.drain(..) {
             let uuid = Uuid::new_v4();
@@ -198,7 +206,6 @@ impl Data {
         let charts = dir::charts()?;
         self.charts.retain(|it| Path::new(&format!("{}/{}", charts, it.local_path)).exists());
         let occurred: HashSet<_> = self.charts.iter().map(|it| it.local_path.clone()).collect();
-        let mut candidates = Vec::new();
         for entry in std::fs::read_dir(dir::custom_charts()?)? {
             let entry = entry?;
             let filename = entry.file_name();
@@ -215,11 +222,28 @@ impl Data {
                 warn!("skip startup import scan after retry limit reached: {filename}");
                 continue;
             }
-            candidates.push(ImportCandidate {
-                path,
-                local_path: filename,
-                id: None,
-            });
+            // Persist retry count before parsing so crashes during parsing still consume one retry.
+            bump_retry(&mut self.import_scan_retry, &filename);
+            persist_retry_state(self);
+            let Ok(mut fs) = prpr::fs::fs_from_file(&path) else {
+                continue;
+            };
+            let result = prpr::fs::load_info(fs.deref_mut()).await;
+            match result {
+                Ok(info) => {
+                    self.import_scan_retry.remove(&filename);
+                    self.charts.push(LocalChart {
+                        info: BriefChartInfo { id: None, ..info.into() },
+                        local_path: filename,
+                        record: None,
+                        mods: Mods::default(),
+                        played_unlock: false,
+                    });
+                }
+                Err(err) => {
+                    warn!(?err, "failed to parse startup custom import candidate: {}", filename);
+                }
+            }
         }
         for entry in std::fs::read_dir(dir::downloaded_charts()?)? {
             let entry = entry?;
@@ -238,40 +262,27 @@ impl Data {
                 warn!("skip startup import scan after retry limit reached: {filename}");
                 continue;
             }
-            candidates.push(ImportCandidate {
-                path,
-                local_path: filename,
-                id: Some(id),
-            });
-        }
-        if !candidates.is_empty() {
             // Persist retry count before parsing so crashes during parsing still consume one retry.
-            for candidate in &candidates {
-                bump_retry(&mut self.import_scan_retry, &candidate.local_path);
-            }
+            bump_retry(&mut self.import_scan_retry, &filename);
             persist_retry_state(self);
-        }
-        for candidate in candidates {
-            let Ok(mut fs) = prpr::fs::fs_from_file(&candidate.path) else {
-                if candidate.id.is_some() {
-                    warn!("failed to open file system for downloaded chart: {}", candidate.local_path);
-                }
+            let Ok(mut fs) = prpr::fs::fs_from_file(&path) else {
+                warn!("failed to open file system for downloaded chart: {}", filename);
                 continue;
             };
             let result = prpr::fs::load_info(fs.deref_mut()).await;
             match result {
                 Ok(info) => {
-                    self.import_scan_retry.remove(&candidate.local_path);
+                    self.import_scan_retry.remove(&filename);
                     self.charts.push(LocalChart {
-                        info: BriefChartInfo { id: candidate.id, ..info.into() },
-                        local_path: candidate.local_path,
+                        info: BriefChartInfo { id: Some(id), ..info.into() },
+                        local_path: filename,
                         record: None,
                         mods: Mods::default(),
                         played_unlock: false,
                     });
                 }
                 Err(err) => {
-                    warn!(?err, "failed to parse startup import candidate: {}", candidate.local_path);
+                    warn!(?err, "failed to parse startup downloaded import candidate: {}", filename);
                 }
             }
         }

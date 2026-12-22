@@ -11,6 +11,7 @@ item-lang = 语言
 item-fullscreen = 全屏模式
 item-offline = 离线模式
 item-offline-sub = 在离线模式下将不能上传成绩
+item-offline-sub-hykb = 不加载在线谱面与排行榜，也不上传成绩
 item-server-status = 服务器状态
 item-server-status-sub = 转到网页查看服务器状态
 check-status = 查看
@@ -22,7 +23,7 @@ item-mp-addr-invalid = 无效的服务器地址
 item-lowq = 低画质模式
 item-lowq-sub = 建议在画面卡顿时启用
 item-effect-quality = GPU 效果质量
-item-effect-quality-sub = 降低谱面着色器离屏分辨率以减少 GPU 带宽
+item-effect-quality-sub = 降低全屏着色器和背景缓存分辨率，音符与打击特效保持清晰
 effect-quality-high = 高
 effect-quality-medium = 中
 effect-quality-low = 低
@@ -70,6 +71,11 @@ item-chart-debug = 谱面调试
 item-chart-debug-sub = 显示判定线编号和朝向
 item-touch-debug = 触摸调试
 item-touch-debug-sub = 游玩过程中显示触摸点
+item-export-logs = 导出日志
+item-export-logs-sub = 将最近七天的日志导出为 ZIP 压缩包以便反馈问题
+item-export-logs-button = 导出
+log-exporting = 正在导出日志…
+log-export-failed = 导出日志失败
 
 load-cali-failed = 加载音频失败
 
@@ -77,6 +83,8 @@ about-content =
   Phira v{ $version }
 
   Phira 是一款玩法基于 Phigros 的非商业社区音乐游戏，使用 Rust 开发。
+
+  本项目为非官方玩家项目，与南京鸽游网络有限公司及《Phigros》官方不存在授权、合作或运营关系。
 
   BiliBili 账号：@Phira官方
   QQ 频道：r48eajexth

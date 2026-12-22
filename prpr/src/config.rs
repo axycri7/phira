@@ -47,17 +47,12 @@ impl Mods {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub enum EffectQuality {
+    #[default]
     High,
     Medium,
     Low,
-}
-
-impl Default for EffectQuality {
-    fn default() -> Self {
-        Self::High
-    }
 }
 
 impl EffectQuality {
@@ -72,24 +67,16 @@ impl EffectQuality {
     pub fn effect_render_scale(self) -> f32 {
         match self {
             Self::High => 1.,
-            Self::Medium => 0.75,
-            Self::Low => 0.5,
+            Self::Medium => 0.8,
+            Self::Low => 0.6,
         }
     }
 
-    pub fn hit_particle_count(self, default: usize) -> usize {
+    pub fn chart_texture_max_edge(self) -> u32 {
         match self {
-            Self::High => default,
-            Self::Medium => default.div_ceil(2),
-            Self::Low => 0,
-        }
-    }
-
-    pub fn hit_particle_lifetime_scale(self) -> f32 {
-        match self {
-            Self::High => 1.,
-            Self::Medium => 0.75,
-            Self::Low => 0.55,
+            Self::High => 4096,
+            Self::Medium => 2048,
+            Self::Low => 1536,
         }
     }
 }
@@ -204,10 +191,5 @@ impl Config {
     #[inline]
     pub fn flip_x(&self) -> bool {
         self.has_mod(Mods::FLIP_X)
-    }
-
-    #[inline]
-    pub fn effect_quality_scale(&self) -> f32 {
-        self.effect_quality.effect_render_scale()
     }
 }

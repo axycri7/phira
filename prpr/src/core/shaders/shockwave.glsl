@@ -28,13 +28,13 @@ void main() {
     float scale_diff = 1.0 - pow(abs(diff * expand), distortion);
     float dt = diff * scale_diff;
 
-    vec2 dir = normalize(tex_coord - center);
+    vec2 dir = (tex_coord - center) / dist;
+    float inv_denom = 1.0 / (progress * dist * 40.0);
 
-    tex_coord += ((dir * dt) / (progress * dist * 40.0));
-    gl_FragColor = texture2D(screenTexture, vec2(tex_coord.x, (tex_coord.y - 0.5) / aspect + 0.5));
-
-    gl_FragColor += (gl_FragColor * scale_diff) / (progress * dist * 40.0);
+    tex_coord += (dir * dt) * inv_denom;
+    vec4 c = texture2D(screenTexture, vec2(tex_coord.x, (tex_coord.y - 0.5) / aspect + 0.5));
+    gl_FragColor = c + (c * scale_diff) * inv_denom;
   } else {
-    gl_FragColor = texture2D(screenTexture, vec2(tex_coord.x, (tex_coord.y - 0.5) / aspect + 0.5));
+    gl_FragColor = texture2D(screenTexture, uv);
   }
 }

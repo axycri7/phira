@@ -313,13 +313,13 @@ impl Scene for EndingScene {
             let lf = -0.48 + (1.2 - y) / 1.9 * 0.4;
             let mut x = lf;
             let p = ran(t, 0.9, 2.6);
-            let mut digits = Vec::with_capacity(7);
+            const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+            let mut digits = [0u32; 7];
             let mut s = res.score;
-            for _ in 0..7 {
-                digits.push(s % 10);
+            for d in digits.iter_mut().rev() {
+                *d = s % 10;
                 s /= 10;
             }
-            digits.reverse();
             let s = 1.5;
             let sr = ui.text("0").size(s).measure_using(&PGR_FONT);
             let h = sr.h;
@@ -334,12 +334,12 @@ impl Scene for EndingScene {
                     let up = p as u32;
                     let dw = (up + 1) % 10;
                     let o = -h * (p - up as f32);
-                    ui.text(up.to_string())
+                    ui.text(DIGITS[up as usize])
                         .pos(x + sr.w / 2., y + o)
                         .anchor(0.5, 0.)
                         .size(s)
                         .draw_using(&PGR_FONT);
-                    ui.text(dw.to_string())
+                    ui.text(DIGITS[dw as usize])
                         .pos(x + sr.w / 2., y + h + o)
                         .anchor(0.5, 0.)
                         .size(s)

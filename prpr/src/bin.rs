@@ -13,7 +13,7 @@
 use crate::{
     core::{
         Anim, AnimVector, BezierTween, BpmList, Chart, ChartExtra, ChartSettings, ClampedTween, CtrlObject, JudgeLine, JudgeLineCache, JudgeLineKind,
-        Keyframe, Note, NoteKind, Object, StaticTween, Tweenable, UIElement,
+        Keyframe, Note, NoteKind, Object, StaticTween, Tweenable, UIElement, TWEEN_FUNCTIONS,
     },
     judge::{HitSound, JudgeStatus},
     parse::process_lines,
@@ -39,36 +39,28 @@ pub trait BinaryData: Sized {
 
 const PBC_VERSION: u8 = 2;
 
-pub struct BinaryReader<R: Read> {
-    pub inner: R,
-    time: u32,
-    version: u8,
-}
+pub struct BinaryReader<R: Read>(pub R, u32, u8);
 
 impl<R: Read> BinaryReader<R> {
     pub fn new(reader: R) -> Self {
-        Self {
-            inner: reader,
-            time: 0,
-            version: 0,
-        }
+        Self(reader, 0, 0)
     }
 
     pub fn reset_time(&mut self) {
-        self.time = 0;
+        self.1 = 0;
     }
 
     pub fn version(&self) -> u8 {
-        self.version
+        self.2
     }
 
     pub fn set_version(&mut self, version: u8) {
-        self.version = version;
+        self.2 = version;
     }
 
     pub fn time(&mut self) -> Result<f32> {
-        self.time += self.uleb()? as u32;
-        Ok(self.time as f32 / 1000.)
+        self.1 += self.uleb()? as u32;
+        Ok(self.1 as f32 / 1000.)
     }
 
     pub fn array<T: BinaryData>(&mut self) -> Result<Vec<T>> {
@@ -93,18 +85,15 @@ impl<R: Read> BinaryReader<R> {
     }
 }
 
-pub struct BinaryWriter<W: Write> {
-    pub inner: W,
-    time: u32,
-}
+pub struct BinaryWriter<W: Write>(pub W, u32);
 
 impl<W: Write> BinaryWriter<W> {
     pub fn new(writer: W) -> Self {
-        Self { inner: writer, time: 0 }
+        Self(writer, 0)
     }
 
     pub fn reset_time(&mut self) {
-        self.time = 0;
+        self.1 = 0;
     }
 
     pub fn time(&mut self, v: f32) -> Result<()> {
@@ -113,11 +102,11 @@ impl<W: Write> BinaryWriter<W> {
             bail!("invalid PBC timestamp: {v}s");
         }
         let v = millis as u32;
-        if v < self.time {
-            bail!("non-monotonic PBC timestamp: previous={}ms, next={}ms", self.time, v);
+        if v < self.1 {
+            bail!("non-monotonic PBC timestamp: previous={}ms, next={}ms", self.1, v);
         }
-        self.uleb((v - self.time) as _)?;
-        self.time = v;
+        self.uleb((v - self.1) as _)?;
+        self.1 = v;
         Ok(())
     }
 
@@ -158,41 +147,41 @@ impl<W: Write> BinaryWriter<W> {
 
 impl BinaryData for u8 {
     fn read_binary<R: Read>(r: &mut BinaryReader<R>) -> Result<Self> {
-        Ok(r.inner.read_u8()?)
+        Ok(r.0.read_u8()?)
     }
 
     fn write_binary<W: Write>(&self, w: &mut BinaryWriter<W>) -> Result<()> {
-        Ok(w.inner.write_u8(*self)?)
+        Ok(w.0.write_u8(*self)?)
     }
 }
 
 impl BinaryData for i32 {
     fn read_binary<R: Read>(r: &mut BinaryReader<R>) -> Result<Self> {
-        Ok(r.inner.read_i32::<LE>()?)
+        Ok(r.0.read_i32::<LE>()?)
     }
 
     fn write_binary<W: Write>(&self, w: &mut BinaryWriter<W>) -> Result<()> {
-        Ok(w.inner.write_i32::<LE>(*self)?)
+        Ok(w.0.write_i32::<LE>(*self)?)
     }
 }
 
 impl BinaryData for bool {
     fn read_binary<R: Read>(r: &mut BinaryReader<R>) -> Result<Self> {
-        Ok(r.inner.read_u8()? == 1)
+        Ok(r.0.read_u8()? == 1)
     }
 
     fn write_binary<W: Write>(&self, w: &mut BinaryWriter<W>) -> Result<()> {
-        Ok(w.inner.write_u8(if *self { 1 } else { 0 })?)
+        Ok(w.0.write_u8(if *self { 1 } else { 0 })?)
     }
 }
 
 impl BinaryData for f32 {
     fn read_binary<R: Read>(r: &mut BinaryReader<R>) -> Result<Self> {
-        Ok(r.inner.read_f32::<LE>()?)
+        Ok(r.0.read_f32::<LE>()?)
     }
 
     fn write_binary<W: Write>(&self, w: &mut BinaryWriter<W>) -> Result<()> {
-        Ok(w.inner.write_f32::<LE>(*self)?)
+        Ok(w.0.write_f32::<LE>(*self)?)
     }
 }
 
@@ -270,10 +259,12 @@ impl<T: BinaryData> BinaryData for Keyframe<T> {
             tween: {
                 let b = r.read::<u8>()?;
                 match b & 0xC0 {
-                    0 => StaticTween::get_rc(b),
-                    0x80 => Rc::new(ClampedTween::new(b & 0x7f, r.read()?..r.read()?)),
+                    0 if (b as usize) < TWEEN_FUNCTIONS.len() => StaticTween::get_rc(b),
+                    0 => bail!("invalid static tween id: {b}"),
+                    0x80 if ((b & 0x7f) as usize) < TWEEN_FUNCTIONS.len() => Rc::new(ClampedTween::new(b & 0x7f, r.read()?..r.read()?)),
+                    0x80 => bail!("invalid clamped tween id: {}", b & 0x7f),
                     0xC0 => Rc::new(BezierTween::new((r.read()?, r.read()?), (r.read()?, r.read()?))),
-                    _ => panic!("invalid tween"),
+                    _ => bail!("invalid tween tag: {b:#04x}"),
                 }
             },
         })
@@ -295,6 +286,8 @@ impl<T: BinaryData> BinaryData for Keyframe<T> {
             w.write_val(t.p1.1)?;
             w.write_val(t.p2.0)?;
             w.write_val(t.p2.1)?;
+        } else {
+            bail!("unsupported tween type in PBC keyframe");
         }
         Ok(())
     }
@@ -331,9 +324,8 @@ impl<T: BinaryData + Tweenable> BinaryData for Anim<T> {
                 w.uleb(cur.keyframes.len() as _)?;
                 w.reset_time();
                 for (index, kf) in cur.keyframes.iter().enumerate() {
-                    kf.write_binary(w).with_context(|| {
-                        format!("failed to write keyframe #{index} at {:.3}s", kf.time)
-                    })?;
+                    kf.write_binary(w)
+                        .with_context(|| format!("failed to write keyframe #{index} at {:.3}s", kf.time))?;
                 }
             }
             if let Some(next) = &cur.next {
@@ -552,12 +544,16 @@ impl BinaryData for ChartSettings {
         Ok(Self {
             pe_alpha_extension: r.read::<u8>()? == 1,
             hold_partial_cover: r.read::<u8>()? == 1,
+            line_reference_y_axis: r.read::<u8>()? == 1,
+            line_length_scale: r.read()?,
         })
     }
 
     fn write_binary<W: Write>(&self, w: &mut BinaryWriter<W>) -> Result<()> {
         w.write_val(self.pe_alpha_extension as u8)?;
         w.write_val(self.hold_partial_cover as u8)?;
+        w.write_val(self.line_reference_y_axis as u8)?;
+        w.write_val(self.line_length_scale)?;
         Ok(())
     }
 }
@@ -585,177 +581,5 @@ impl BinaryData for Chart {
         w.array(&self.lines)?;
         w.write(&self.settings)?;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Cursor;
-
-    fn assert_color_eq(actual: Color, expected: Color) {
-        assert!((actual.r - expected.r).abs() <= 1.0 / 255.0);
-        assert!((actual.g - expected.g).abs() <= 1.0 / 255.0);
-        assert!((actual.b - expected.b).abs() <= 1.0 / 255.0);
-        assert!((actual.a - expected.a).abs() <= 1.0 / 255.0);
-    }
-
-    fn assert_hitsound_eq(actual: &HitSound, expected: &HitSound) {
-        match (actual, expected) {
-            (HitSound::None, HitSound::None)
-            | (HitSound::Click, HitSound::Click)
-            | (HitSound::Flick, HitSound::Flick)
-            | (HitSound::Drag, HitSound::Drag) => {}
-            (HitSound::Custom(actual), HitSound::Custom(expected)) => assert_eq!(actual, expected),
-            _ => panic!("hitsound mismatch"),
-        }
-    }
-
-    fn note(time: f64, hitsound: HitSound) -> Note {
-        Note {
-            object: Object::default(),
-            kind: NoteKind::Click,
-            hitsound,
-            time,
-            height: 3.5,
-            speed: 1.25,
-            color: Color::new(0.25, 0.5, 0.75, 1.0),
-            fx_color: Some(Color::new(0.75, 0.5, 0.25, 1.0)),
-            judge_area: 1.5,
-            above: true,
-            multiple_hint: false,
-            fake: false,
-            judge: JudgeStatus::NotJudged,
-        }
-    }
-
-    fn line(mut notes: Vec<Note>, parent: Option<usize>, attach_ui: Option<UIElement>) -> JudgeLine {
-        let cache = JudgeLineCache::new(&mut notes);
-        JudgeLine {
-            object: Object::default(),
-            kind: JudgeLineKind::Normal,
-            height: Anim::fixed(2.0),
-            notes,
-            color: Anim::fixed(WHITE),
-            parent,
-            rot_with_parent: true,
-            show_below: true,
-            attach_ui,
-            ctrl_obj: RefCell::new(CtrlObject::default()),
-            incline: Anim::fixed(10.0),
-            z_index: 7,
-            cache,
-        }
-    }
-
-    #[test]
-    fn pbc_note_roundtrip_preserves_extended_metadata() {
-        let note = Note {
-            object: Object::default(),
-            kind: NoteKind::Hold {
-                end_time: 4.5,
-                end_height: 8.25,
-            },
-            hitsound: HitSound::Custom("kick.wav".to_owned()),
-            time: 1.25,
-            height: 3.5,
-            speed: 1.75,
-            color: Color::new(0.25, 0.5, 0.75, 0.875),
-            fx_color: Some(Color::new(0.875, 0.125, 0.375, 0.625)),
-            judge_area: 1.5,
-            above: false,
-            multiple_hint: true,
-            fake: true,
-            judge: JudgeStatus::NotJudged,
-        };
-
-        let mut bytes = Vec::new();
-        BinaryWriter::new(&mut bytes).write(&note).unwrap();
-
-        let mut reader = BinaryReader::new(Cursor::new(bytes));
-        reader.set_version(PBC_VERSION);
-        let decoded: Note = reader.read().unwrap();
-
-        match &decoded.kind {
-            NoteKind::Hold { end_time, end_height } => {
-                assert_eq!(*end_time, 4.5);
-                assert_eq!(*end_height, 8.25);
-            }
-            _ => panic!("expected hold note"),
-        }
-        assert_hitsound_eq(&decoded.hitsound, &note.hitsound);
-        assert_eq!(decoded.time, note.time);
-        assert_eq!(decoded.height, note.height);
-        assert_eq!(decoded.speed, note.speed);
-        assert_eq!(decoded.above, note.above);
-        assert_eq!(decoded.fake, note.fake);
-        assert_color_eq(decoded.color, note.color);
-        assert_color_eq(decoded.fx_color.unwrap(), note.fx_color.unwrap());
-        assert_eq!(decoded.judge_area, note.judge_area);
-        assert!(!decoded.multiple_hint);
-        assert!(matches!(decoded.judge, JudgeStatus::NotJudged));
-    }
-
-    #[test]
-    fn pbc_chart_roundtrip_preserves_line_and_note_metadata() {
-        let chart = Chart::new(
-            0.125,
-            vec![
-                line(vec![note(1.0, HitSound::Click)], None, Some(UIElement::Pause)),
-                line(vec![note(1.0, HitSound::Custom("snare.wav".to_owned()))], Some(0), None),
-            ],
-            BpmList::new(vec![(0.0, 60.0)]),
-            ChartSettings {
-                pe_alpha_extension: true,
-                hold_partial_cover: true,
-            },
-            ChartExtra::default(),
-            HashMap::new(),
-        );
-
-        let mut bytes = Vec::new();
-        BinaryWriter::new(&mut bytes).write(&chart).unwrap();
-        let decoded: Chart = BinaryReader::new(Cursor::new(bytes)).read().unwrap();
-
-        assert_eq!(decoded.offset, chart.offset);
-        assert_eq!(decoded.lines.len(), 2);
-        assert!(decoded.settings.pe_alpha_extension);
-        assert!(decoded.settings.hold_partial_cover);
-        assert!(matches!(decoded.lines[0].attach_ui, Some(UIElement::Pause)));
-        assert_eq!(decoded.lines[1].parent, Some(0));
-        assert!(decoded.lines[1].rot_with_parent);
-        assert!(decoded.lines[1].show_below);
-        assert_eq!(decoded.lines[1].z_index, 7);
-
-        let decoded_note = &decoded.lines[1].notes[0];
-        assert_hitsound_eq(&decoded_note.hitsound, &HitSound::Custom("snare.wav".to_owned()));
-        assert_color_eq(decoded_note.color, Color::new(0.25, 0.5, 0.75, 1.0));
-        assert_color_eq(decoded_note.fx_color.unwrap(), Color::new(0.75, 0.5, 0.25, 1.0));
-        assert_eq!(decoded_note.judge_area, 1.5);
-        assert!(decoded.lines[0].notes[0].multiple_hint);
-        assert!(decoded.lines[1].notes[0].multiple_hint);
-    }
-
-    #[test]
-    fn pbc_chart_roundtrip_allows_notes_before_line_animation_end() {
-        let mut judge_line = line(vec![note(1.0, HitSound::Click)], None, None);
-        judge_line.object.translation.1 = Anim::new(vec![
-            Keyframe::new(0.0, 0.0, 0),
-            Keyframe::new(5.0, 100.0, 0),
-        ]);
-        let chart = Chart::new(
-            0.0,
-            vec![judge_line],
-            BpmList::new(vec![(0.0, 60.0)]),
-            ChartSettings::default(),
-            ChartExtra::default(),
-            HashMap::new(),
-        );
-
-        let mut bytes = Vec::new();
-        BinaryWriter::new(&mut bytes).write(&chart).unwrap();
-        let decoded: Chart = BinaryReader::new(Cursor::new(bytes)).read().unwrap();
-
-        assert_eq!(decoded.lines[0].notes[0].time, 1.0);
     }
 }

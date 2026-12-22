@@ -66,14 +66,24 @@ impl LoadingScene {
     pub async fn load(fs: &mut dyn FileSystem, path: &str) -> Result<(SafeTexture, SafeTexture, Color)> {
         let image = image::load_from_memory(&fs.load_file(path).await?).context("Failed to decode image")?;
         let (w, h) = (image.width(), image.height());
-        let size = w as usize * h as usize;
+        const BLUR_MAX_EDGE: u32 = 512;
+        let max_edge = w.max(h);
+        let (bw, bh, mut blurred_rgb, blur_radius) = if max_edge > BLUR_MAX_EDGE {
+            let scale = BLUR_MAX_EDGE as f32 / max_edge as f32;
+            let bw = ((w as f32 * scale).round() as u32).max(1);
+            let bh = ((h as f32 * scale).round() as u32).max(1);
+            let small = image.resize_exact(bw, bh, image::imageops::FilterType::Triangle);
+            (bw, bh, small.to_rgb8(), (50. * scale).max(1.))
+        } else {
+            (w, h, image.to_rgb8(), 50.)
+        };
+        let blur_size = bw as usize * bh as usize;
 
-        let mut blurred_rgb = image.to_rgb8();
         let color = color_thief::get_palette(&blurred_rgb, color_thief::ColorFormat::Rgb, 10, 2)?[0];
-        let mut vec = unsafe { Vec::from_raw_parts(std::mem::transmute::<*mut u8, *mut [u8; 3]>(blurred_rgb.as_mut_ptr()), size, size) };
-        fastblur::gaussian_blur(&mut vec, w as _, h as _, 50.);
+        let mut vec = unsafe { Vec::from_raw_parts(std::mem::transmute::<*mut u8, *mut [u8; 3]>(blurred_rgb.as_mut_ptr()), blur_size, blur_size) };
+        fastblur::gaussian_blur(&mut vec, bw as _, bh as _, blur_radius);
         std::mem::forget(vec);
-        let mut blurred = Vec::with_capacity(size * 4);
+        let mut blurred = Vec::with_capacity(blur_size * 4);
         for input in blurred_rgb.chunks_exact(3) {
             blurred.extend_from_slice(input);
             blurred.push(255);
@@ -81,8 +91,8 @@ impl LoadingScene {
         Ok((
             Texture2D::from_rgba8(w as _, h as _, &image.into_rgba8()).into(),
             Texture2D::from_image(&Image {
-                width: w as _,
-                height: h as _,
+                width: bw as _,
+                height: bh as _,
                 bytes: blurred,
             })
             .into(),

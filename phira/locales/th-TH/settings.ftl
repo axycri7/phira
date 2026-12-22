@@ -51,11 +51,18 @@ item-chart-debug = Beatmap debug mode
 item-chart-debug-sub = แสดงตัวเลขของ Line นั้นๆ
 item-touch-debug = Touch debug mode
 item-touch-debug-sub = แสดงจุดที่สัมผัส
+item-export-logs = ส่งออกบันทึก
+item-export-logs-sub = ส่งออกบันทึกจากเจ็ดวันที่ผ่านมาเป็นไฟล์ ZIP เพื่อรายงานปัญหา
+item-export-logs-button = ส่งออก
+log-exporting = กำลังส่งออกบันทึก…
+log-export-failed = ส่งออกบันทึกไม่สำเร็จ
 load-cali-failed = ไม่สามารถโหลดเสียงได้
 about-content =
     Phira v{ $version }
 
     Phira คือเกมรูทึมที่ไม่แสวงหาผลกำไรและขับเคลื่อนโดยชุมชน ได้รับแรงบันดาลใจจาก Phigros
+
+    โปรเจกต์นี้เป็นโปรเจกต์ของผู้เล่นที่ไม่เป็นทางการ และไม่มีความสัมพันธ์ในด้านการอนุญาต การร่วมมือ หรือการดำเนินงานใด ๆ กับ Pigeon Games Co., Ltd. หรือทีมงานทางการของ Phigros
 
     BiliBili Account: @Phira官方
     QQ Guild: r48eajexth

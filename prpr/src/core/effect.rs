@@ -1,5 +1,5 @@
-use super::{Anim, Resource, Tweenable};
-use crate::ext::{get_viewport, screen_aspect};
+use super::{Anim, MSRenderTarget, Resource, Tweenable};
+use crate::ext::screen_aspect;
 use anyhow::{anyhow, bail, Result};
 use macroquad::prelude::*;
 use miniquad::UniformType;
@@ -73,7 +73,6 @@ pub struct Effect {
     time_range: Range<f64>,
     t: f64,
     material: Material,
-    defaults: Vec<Box<dyn Uniform>>,
     uniforms: Vec<Box<dyn Uniform>>,
     pub global: bool,
 }
@@ -124,22 +123,30 @@ impl Effect {
         for u in &uniforms {
             add_uniform(u.uniform_pair());
         }
+        let material = load_material(
+            VERTEX_SHADER,
+            shader,
+            MaterialParams {
+                uniforms: new_uniforms,
+                textures: vec!["screenTexture".to_owned()],
+                ..Default::default()
+            },
+        )?;
+        for def in &defaults {
+            def.apply(&material);
+        }
         Ok(Self {
             time_range,
             t: f64::NEG_INFINITY,
-            defaults,
-            material: load_material(
-                VERTEX_SHADER,
-                shader,
-                MaterialParams {
-                    uniforms: new_uniforms,
-                    textures: vec!["screenTexture".to_owned()],
-                    ..Default::default()
-                },
-            )?,
+            material,
             uniforms,
             global,
         })
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.time_range.contains(&self.t)
     }
 
     pub fn update(&mut self, res: &Resource) {
@@ -153,32 +160,45 @@ impl Effect {
     }
 
     pub fn render(&self, res: &mut Resource) {
-        if !self.time_range.contains(&self.t) {
+        let aspect_ratio = res.aspect_ratio;
+        let Some(target) = res.effect_target.as_ref().or(res.chart_target.as_ref()) else {
+            return;
+        };
+        let viewport = if self.global {
+            let dim = target.texture_dim();
+            (0, 0, dim.0 as i32, dim.1 as i32)
+        } else {
+            res.mapped_playfield_viewport(target)
+        };
+        let Some(target) = res.effect_target.as_mut().or(res.chart_target.as_mut()) else {
+            return;
+        };
+        self.render_on(target, aspect_ratio, viewport);
+    }
+
+    pub fn render_on(&self, target: &mut MSRenderTarget, aspect_ratio: f32, viewport: (i32, i32, i32, i32)) {
+        if !self.is_active() {
             return;
         }
         let mut gl = unsafe { get_internal_gl() };
         gl.flush();
 
-        for def in &self.defaults {
-            def.apply(&self.material);
-        }
         for uniform in &self.uniforms {
             uniform.apply(&self.material);
         }
         self.material.set_uniform("time", self.t as f32);
-        let target = res.chart_target.as_mut().unwrap();
         target.swap();
         let tex = target.old().texture;
         self.material.set_texture("screenTexture", tex);
         let screen_dim = vec2(tex.width(), tex.height());
         self.material.set_uniform("screenSize", screen_dim);
         gl.quad_gl.render_pass(Some(target.output().render_pass));
-
-        let vp = get_viewport();
-        self.material.set_uniform("UVScale", vec2(vp.2 as _, vp.3 as _) / screen_dim);
+        gl.quad_gl.viewport(Some(viewport));
+        self.material
+            .set_uniform("UVScale", vec2(viewport.2 as f32, viewport.3 as f32) / screen_dim);
 
         gl_use_material(self.material);
-        let top = 1. / if self.global { screen_aspect() } else { res.aspect_ratio };
+        let top = 1. / if self.global { screen_aspect() } else { aspect_ratio };
         draw_rectangle(-1., -top, 2., top * 2., WHITE);
         gl_use_default_material();
     }

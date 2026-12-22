@@ -141,6 +141,7 @@ download_angle_libs_from_release() {
 
     echo "=== Using ANGLE libraries from ${ANGLE_RELEASE_REPO} latest release ==="
 }
+
 echo "=== Building libphira.so for ${TARGET} ==="
 cargo +${RUST_TOOLCHAIN} ndk \
     -t ${TARGET} \
@@ -220,10 +221,8 @@ if [[ "${SIGN_APK:-0}" == "1" ]]; then
     apktool d -f -o "${DECODE_DIR}" "${APK_INPUT}"
 
     # ── Patch Java layer smali ────────────────────────────────────────────────
-    # The current flow repacks an existing APK, so Java sources are not compiled.
-    # Patch the decoded DEX smali to call the updated native initializeContext
-    # hook with the build-time ANGLE preference.
     patch_angle_smali "${DECODE_DIR}" "${ANGLE}"
+
     # ── Replace native library ────────────────────────────────────────────────
     mkdir -p "${DECODE_DIR}/lib/${ABI_DIR}"
     cp "${SO_SRC}" "${DECODE_DIR}/lib/${ABI_DIR}/libphira.so"
@@ -238,6 +237,7 @@ if [[ "${SIGN_APK:-0}" == "1" ]]; then
             cp "${ANGLE_SRC_DIR}/${lib}" "${DECODE_DIR}/lib/${ABI_DIR}/${lib}"
         done
     fi
+
     # ── Rename package ────────────────────────────────────────────────────────
     PKG_NEW="${PKG_NAME:-org.flos.phira}"
     PKG_OLD=$(grep -m1 'package=' "${DECODE_DIR}/AndroidManifest.xml" \

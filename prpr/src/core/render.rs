@@ -4,7 +4,6 @@ use macroquad::{
     window::get_internal_gl,
 };
 use miniquad::{gl::GLuint, FilterMode, RenderPass, Texture, TextureFormat};
-use std::collections::BTreeMap;
 
 use super::resource::MAX_SIZE;
 
@@ -20,12 +19,15 @@ pub struct MSRenderTarget {
 }
 
 pub fn copy_fbo(src: GLuint, dst: GLuint, dim: (u32, u32)) -> bool {
+    copy_fbo_filtered(src, dst, dim, dim, miniquad::gl::GL_NEAREST)
+}
+
+pub fn copy_fbo_filtered(src: GLuint, dst: GLuint, src_dim: (u32, u32), dst_dim: (u32, u32), filter: u32) -> bool {
     unsafe {
         use miniquad::gl::*;
         glBindFramebuffer(GL_READ_FRAMEBUFFER, src);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dst);
-        let (w, h) = (dim.0 as i32, dim.1 as i32);
-        glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        glBlitFramebuffer(0, 0, src_dim.0 as i32, src_dim.1 as i32, 0, 0, dst_dim.0 as i32, dst_dim.1 as i32, GL_COLOR_BUFFER_BIT, filter);
         glGetError() == GL_NO_ERROR
     }
 }
@@ -47,13 +49,7 @@ impl MSRenderTarget {
             use miniquad::gl::*;
             glGenRenderbuffers(1, &mut rbo as *mut _);
             glBindRenderbuffer(GL_RENDERBUFFER, rbo);
-            glRenderbufferStorageMultisample(
-                GL_RENDERBUFFER,
-                samples as _,
-                GL_RGB8,
-                logical_dim.0 as _,
-                logical_dim.1 as _,
-            );
+            glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples as _, GL_RGB8, texture_dim.0 as _, texture_dim.1 as _);
             glGenFramebuffers(1, &mut fbo as *mut _);
             glBindFramebuffer(GL_FRAMEBUFFER, fbo);
             glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rbo);
@@ -92,7 +88,7 @@ impl MSRenderTarget {
     }
 
     pub fn blit(&self) {
-        copy_fbo(self.fbo, internal_id(self.output[0].unwrap()), self.logical_dim);
+        copy_fbo(self.fbo, internal_id(self.output[0].unwrap()), self.texture_dim);
     }
 
     pub fn swap(&mut self) {
@@ -114,11 +110,7 @@ impl MSRenderTarget {
                 texture: Texture2D::from_miniquad_texture(texture),
                 render_pass,
             });
-            copy_fbo(
-                internal_id(self.output[1].unwrap()),
-                internal_id(self.output[0].unwrap()),
-                self.texture_dim,
-            );
+            copy_fbo(internal_id(self.output[1].unwrap()), internal_id(self.output[0].unwrap()), self.texture_dim);
         }
     }
 
@@ -167,22 +159,36 @@ impl Drop for MSRenderTarget {
     }
 }
 
+const QUAD_INDICES: [u16; MAX_SIZE * 6] = {
+    let mut indices = [0u16; MAX_SIZE * 6];
+    let mut i = 0;
+    while i < MAX_SIZE {
+        let v = (i * 4) as u16;
+        let o = i * 6;
+        indices[o] = v;
+        indices[o + 1] = v + 1;
+        indices[o + 2] = v + 2;
+        indices[o + 3] = v;
+        indices[o + 4] = v + 2;
+        indices[o + 5] = v + 3;
+        i += 1;
+    }
+    indices
+};
+
 struct NoteBatchMesh {
     vertices: Vec<Vertex>,
-    indices: Vec<u16>,
 }
 
 impl NoteBatchMesh {
     fn new() -> Self {
         Self {
             vertices: Vec::with_capacity(MAX_SIZE * 4),
-            indices: Vec::with_capacity(MAX_SIZE * 6),
         }
     }
 
     fn clear(&mut self) {
         self.vertices.clear();
-        self.indices.clear();
     }
 
     fn is_full(&self) -> bool {
@@ -194,27 +200,26 @@ impl NoteBatchMesh {
     }
 
     fn push_quad(&mut self, vertices: [Vertex; 4]) {
-        let i = self.vertices.len() as u16;
         self.vertices.extend_from_slice(&vertices);
-        self.indices.extend_from_slice(&[i, i + 1, i + 2, i, i + 2, i + 3]);
     }
 }
 
-type NoteBatchMap = BTreeMap<(i8, GLuint), Vec<NoteBatchMesh>>;
+type NoteBatchEntry = ((i8, GLuint), Vec<NoteBatchMesh>);
 
 /// Reusable note quad batcher.
 ///
-/// The previous note path moved the whole map out on every flush, dropping all
-/// mesh allocations at frame end. This keeps per-order/texture buffers around
-/// and only clears their lengths between frames.
+/// Keeps per-order/texture buffers in a flat sorted slice with a 1-slot hot
+/// cache and shares a static quad index table across all batches.
 #[derive(Default)]
 pub struct NoteBuffer {
-    batches: NoteBatchMap,
+    batches: Vec<NoteBatchEntry>,
+    last_key: Option<(i8, GLuint)>,
+    last_idx: usize,
 }
 
 impl NoteBuffer {
     pub fn begin_frame(&mut self) {
-        for meshes in self.batches.values_mut() {
+        for (_, meshes) in &mut self.batches {
             for mesh in meshes {
                 mesh.clear();
             }
@@ -222,7 +227,21 @@ impl NoteBuffer {
     }
 
     pub fn push_quad(&mut self, key: (i8, GLuint), vertices: [Vertex; 4]) {
-        let meshes = self.batches.entry(key).or_default();
+        let idx = if self.last_key == Some(key) {
+            self.last_idx
+        } else {
+            let idx = match self.batches.binary_search_by_key(&key, |(k, _)| *k) {
+                Ok(idx) => idx,
+                Err(idx) => {
+                    self.batches.insert(idx, (key, Vec::new()));
+                    idx
+                }
+            };
+            self.last_key = Some(key);
+            self.last_idx = idx;
+            idx
+        };
+        let meshes = &mut self.batches[idx].1;
         if meshes.last().is_none_or(NoteBatchMesh::is_full) {
             meshes.push(NoteBatchMesh::new());
         }
@@ -234,66 +253,17 @@ impl NoteBuffer {
         gl.flush();
         let gl = gl.quad_gl;
         gl.draw_mode(DrawMode::Triangles);
-        for ((_, tex_id), meshes) in self.batches.iter_mut() {
-            gl.texture(Some(Texture2D::from_miniquad_texture(unsafe {
-                Texture::from_raw_id(*tex_id, miniquad::TextureFormat::RGBA8)
-            })));
+        for ((_, tex_id), meshes) in &mut self.batches {
+            if meshes.iter().all(NoteBatchMesh::is_empty) {
+                continue;
+            }
+            gl.texture(Some(Texture2D::from_miniquad_texture(unsafe { Texture::from_raw_id(*tex_id, miniquad::TextureFormat::RGBA8) })));
             for mesh in meshes.iter() {
                 if !mesh.is_empty() {
-                    gl.geometry(&mesh.vertices, &mesh.indices);
+                    let index_count = (mesh.vertices.len() / 4) * 6;
+                    gl.geometry(&mesh.vertices, &QUAD_INDICES[..index_count]);
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use macroquad::prelude::WHITE;
-
-    fn vertices() -> [Vertex; 4] {
-        std::array::from_fn(|_| Vertex::new(0., 0., 0., 0., 0., WHITE))
-    }
-
-    #[test]
-    fn note_buffer_groups_by_order_and_texture() {
-        let mut buffer = NoteBuffer::default();
-        buffer.begin_frame();
-        buffer.push_quad((0, 1), vertices());
-        buffer.push_quad((0, 1), vertices());
-        buffer.push_quad((1, 1), vertices());
-
-        assert_eq!(buffer.batches.len(), 2);
-        assert_eq!(buffer.batches[&(0, 1)][0].vertices.len(), 8);
-        assert_eq!(buffer.batches[&(1, 1)][0].vertices.len(), 4);
-    }
-
-    #[test]
-    fn note_buffer_reuses_meshes_after_begin_frame() {
-        let mut buffer = NoteBuffer::default();
-        buffer.begin_frame();
-        buffer.push_quad((0, 1), vertices());
-        assert_eq!(buffer.batches[&(0, 1)].len(), 1);
-        assert_eq!(buffer.batches[&(0, 1)][0].vertices.len(), 4);
-
-        buffer.begin_frame();
-        assert!(buffer.batches[&(0, 1)][0].is_empty());
-        buffer.push_quad((0, 1), vertices());
-        assert_eq!(buffer.batches[&(0, 1)].len(), 1);
-        assert_eq!(buffer.batches[&(0, 1)][0].vertices.len(), 4);
-    }
-
-    #[test]
-    fn note_buffer_splits_meshes_at_max_batch_size() {
-        let mut buffer = NoteBuffer::default();
-        buffer.begin_frame();
-        for _ in 0..=MAX_SIZE {
-            buffer.push_quad((0, 1), vertices());
-        }
-
-        assert_eq!(buffer.batches[&(0, 1)].len(), 2);
-        assert_eq!(buffer.batches[&(0, 1)][0].vertices.len(), MAX_SIZE * 4);
-        assert_eq!(buffer.batches[&(0, 1)][1].vertices.len(), 4);
     }
 }

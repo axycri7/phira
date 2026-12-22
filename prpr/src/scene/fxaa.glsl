@@ -18,17 +18,15 @@ uniform sampler2D screenTexture;
 
 //optimized version for mobile, where dependent
 //texture reads can be a bottleneck
-vec4 fxaa(sampler2D tex, vec2 fragCoord, vec2 resolution,
+vec4 fxaa(sampler2D tex, vec2 uv, mediump vec2 inverseVP,
             vec2 v_rgbNW, vec2 v_rgbNE,
-            vec2 v_rgbSW, vec2 v_rgbSE,
-            vec2 v_rgbM) {
+            vec2 v_rgbSW, vec2 v_rgbSE) {
     vec4 color;
-    mediump vec2 inverseVP = vec2(1.0 / resolution.x, 1.0 / resolution.y);
     vec3 rgbNW = texture2D(tex, v_rgbNW).xyz;
     vec3 rgbNE = texture2D(tex, v_rgbNE).xyz;
     vec3 rgbSW = texture2D(tex, v_rgbSW).xyz;
     vec3 rgbSE = texture2D(tex, v_rgbSE).xyz;
-    vec4 texColor = texture2D(tex, v_rgbM);
+    vec4 texColor = texture2D(tex, uv);
     vec3 rgbM  = texColor.xyz;
     vec3 luma = vec3(0.299, 0.587, 0.114);
     float lumaNW = dot(rgbNW, luma);
@@ -52,11 +50,11 @@ vec4 fxaa(sampler2D tex, vec2 fragCoord, vec2 resolution,
               dir * rcpDirMin)) * inverseVP;
 
     vec3 rgbA = 0.5 * (
-        texture2D(tex, fragCoord * inverseVP + dir * (1.0 / 3.0 - 0.5)).xyz +
-        texture2D(tex, fragCoord * inverseVP + dir * (2.0 / 3.0 - 0.5)).xyz);
+        texture2D(tex, uv + dir * (1.0 / 3.0 - 0.5)).xyz +
+        texture2D(tex, uv + dir * (2.0 / 3.0 - 0.5)).xyz);
     vec3 rgbB = rgbA * 0.5 + 0.25 * (
-        texture2D(tex, fragCoord * inverseVP + dir * -0.5).xyz +
-        texture2D(tex, fragCoord * inverseVP + dir * 0.5).xyz);
+        texture2D(tex, uv + dir * -0.5).xyz +
+        texture2D(tex, uv + dir * 0.5).xyz);
 
     float lumaB = dot(rgbB, luma);
     if ((lumaB < lumaMin) || (lumaB > lumaMax))
@@ -66,31 +64,13 @@ vec4 fxaa(sampler2D tex, vec2 fragCoord, vec2 resolution,
     return color;
 }
 
-void texcoords(vec2 fragCoord, vec2 resolution,
-            out vec2 v_rgbNW, out vec2 v_rgbNE,
-            out vec2 v_rgbSW, out vec2 v_rgbSE,
-            out vec2 v_rgbM) {
-    vec2 inverseVP = 1.0 / resolution.xy;
-    v_rgbNW = (fragCoord + vec2(-1.0, -1.0)) * inverseVP;
-    v_rgbNE = (fragCoord + vec2(1.0, -1.0)) * inverseVP;
-    v_rgbSW = (fragCoord + vec2(-1.0, 1.0)) * inverseVP;
-    v_rgbSE = (fragCoord + vec2(1.0, 1.0)) * inverseVP;
-    v_rgbM = vec2(fragCoord * inverseVP);
-}
-
-
 void main() {
-    mediump vec2 v_rgbNW;
-    mediump vec2 v_rgbNE;
-    mediump vec2 v_rgbSW;
-    mediump vec2 v_rgbSE;
-    mediump vec2 v_rgbM;
-
-    vec2 fragCoord = uv * screenSize;
-
-    //compute the texture coords
-    texcoords(fragCoord, screenSize, v_rgbNW, v_rgbNE, v_rgbSW, v_rgbSE, v_rgbM);
+    mediump vec2 inverseVP = 1.0 / screenSize;
+    mediump vec2 v_rgbNW = uv + vec2(-inverseVP.x, -inverseVP.y);
+    mediump vec2 v_rgbNE = uv + vec2(inverseVP.x, -inverseVP.y);
+    mediump vec2 v_rgbSW = uv + vec2(-inverseVP.x, inverseVP.y);
+    mediump vec2 v_rgbSE = uv + inverseVP;
 
     //compute FXAA
-    gl_FragColor = fxaa(screenTexture, fragCoord, screenSize, v_rgbNW, v_rgbNE, v_rgbSW, v_rgbSE, v_rgbM);
+    gl_FragColor = fxaa(screenTexture, uv, inverseVP, v_rgbNW, v_rgbNE, v_rgbSW, v_rgbSE);
 }
