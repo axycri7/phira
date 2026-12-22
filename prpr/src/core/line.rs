@@ -471,10 +471,7 @@ impl JudgeLine {
                     inv.transform_point(&Point::new(vw, -vh)),
                     inv.transform_point(&Point::new(vw, vh)),
                 ];
-                (
-                    p[0].y.max(p[1].y.max(p[2].y.max(p[3].y))) * res.aspect_ratio,
-                    -p[0].y.min(p[1].y.min(p[2].y.min(p[3].y))) * res.aspect_ratio,
-                )
+                (p[0].y.max(p[1].y.max(p[2].y.max(p[3].y))) * res.aspect_ratio, -p[0].y.min(p[1].y.min(p[2].y.min(p[3].y))) * res.aspect_ratio)
             } else {
                 (0., 0.)
             };

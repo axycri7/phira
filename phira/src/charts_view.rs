@@ -570,7 +570,7 @@ impl ChartsView {
                                         .draw();
                                     if let Some(symbol) = item.symbol {
                                         let mut buf = [0u8; 4];
-                                        ui.text(symbol.encode_utf8(&mut buf))
+                                        ui.text(&*symbol.encode_utf8(&mut buf))
                                             .pos(r.x + 0.01, r.y + 0.01)
                                             .size(0.8 * r.w / cw)
                                             .color(c)

@@ -291,14 +291,7 @@ pub fn compute_spectrogram(
     let spec_frames: Vec<Vec<f32>> = (0..num_frames)
         .into_par_iter()
         .map_init(
-            || {
-                (
-                    r2c.make_input_vec(),
-                    r2c.make_output_vec(),
-                    r2c.make_scratch_vec(),
-                    vec![0.0f32; window_size / 2 + 1],
-                )
-            },
+            || (r2c.make_input_vec(), r2c.make_output_vec(), r2c.make_scratch_vec(), vec![0.0f32; window_size / 2 + 1]),
             |(windowed, spectrum, scratch, magnitude), frame_idx| {
                 let start = frame_idx * hop_size;
                 for ((dst, &s), &w) in windowed.iter_mut().zip(&samples[start..start + window_size]).zip(&window) {

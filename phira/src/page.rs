@@ -361,7 +361,7 @@ impl Fader {
             let mut buf = [0u8; 4];
             for c in s.chars() {
                 x += ui
-                    .text(c.encode_utf8(&mut buf))
+                    .text(&*c.encode_utf8(&mut buf))
                     .pos(x, tp)
                     .anchor(0., 0.)
                     .size(1.2)
