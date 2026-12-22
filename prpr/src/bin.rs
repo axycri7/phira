@@ -37,7 +37,7 @@ pub trait BinaryData: Sized {
     fn write_binary<W: Write>(&self, w: &mut BinaryWriter<W>) -> Result<()>;
 }
 
-const PBC_VERSION: u8 = 2;
+const PBC_VERSION: u8 = 3;
 
 pub struct BinaryReader<R: Read>(pub R, u32, u8);
 
@@ -185,6 +185,42 @@ impl BinaryData for f32 {
     }
 }
 
+impl BinaryData for f64 {
+    fn read_binary<R: Read>(r: &mut BinaryReader<R>) -> Result<Self> {
+        Ok(r.0.read_f64::<LE>()?)
+    }
+
+    fn write_binary<W: Write>(&self, w: &mut BinaryWriter<W>) -> Result<()> {
+        Ok(w.0.write_f64::<LE>(*self)?)
+    }
+}
+
+impl BinaryData for BpmList {
+    fn read_binary<R: Read>(r: &mut BinaryReader<R>) -> Result<Self> {
+        let len = r.uleb()?;
+        if len == 0 {
+            bail!("empty PBC bpm_list");
+        }
+        let elements = (0..len).map(|_| Ok((r.read()?, r.read()?, r.read()?))).collect::<Result<Vec<_>>>()?;
+        let mut bpm_list = BpmList::default();
+        bpm_list.elements = elements;
+        Ok(bpm_list)
+    }
+
+    fn write_binary<W: Write>(&self, w: &mut BinaryWriter<W>) -> Result<()> {
+        if self.elements.is_empty() {
+            bail!("empty PBC bpm_list");
+        }
+        w.uleb(self.elements.len() as _)?;
+        for &(beats, time, bpm) in &self.elements {
+            w.write_val(beats)?;
+            w.write_val(time)?;
+            w.write_val(bpm)?;
+        }
+        Ok(())
+    }
+}
+
 impl BinaryData for String {
     fn read_binary<R: Read>(r: &mut BinaryReader<R>) -> Result<Self> {
         Ok(String::from_utf8(r.array()?)?)
@@ -211,14 +247,18 @@ impl<T: BinaryData> BinaryData for Option<T> {
 
 impl BinaryData for Color {
     fn read_binary<R: Read>(r: &mut BinaryReader<R>) -> Result<Self> {
-        Ok(Self::from_rgba(r.read()?, r.read()?, r.read()?, r.read()?))
+        if r.version() >= 3 {
+            Ok(Self::new(r.read()?, r.read()?, r.read()?, r.read()?))
+        } else {
+            Ok(Self::from_rgba(r.read()?, r.read()?, r.read()?, r.read()?))
+        }
     }
 
     fn write_binary<W: Write>(&self, w: &mut BinaryWriter<W>) -> Result<()> {
-        w.write_val((self.r * 256.) as u8)?;
-        w.write_val((self.g * 256.) as u8)?;
-        w.write_val((self.b * 256.) as u8)?;
-        w.write_val((self.a * 256.) as u8)?;
+        w.write_val(self.r)?;
+        w.write_val(self.g)?;
+        w.write_val(self.b)?;
+        w.write_val(self.a)?;
         Ok(())
     }
 }
@@ -254,7 +294,7 @@ impl BinaryData for HitSound {
 impl<T: BinaryData> BinaryData for Keyframe<T> {
     fn read_binary<R: Read>(r: &mut BinaryReader<R>) -> Result<Self> {
         Ok(Self {
-            time: r.time()? as f64,
+            time: if r.version() >= 3 { r.read()? } else { r.time()? as f64 },
             value: r.read()?,
             tween: {
                 let b = r.read::<u8>()?;
@@ -271,7 +311,7 @@ impl<T: BinaryData> BinaryData for Keyframe<T> {
     }
 
     fn write_binary<W: Write>(&self, w: &mut BinaryWriter<W>) -> Result<()> {
-        w.time(self.time as f32)?;
+        w.write_val(self.time)?;
         w.write(&self.value)?;
         let tween = self.tween.as_any();
         if let Some(t) = tween.downcast_ref::<StaticTween>() {
@@ -383,19 +423,28 @@ impl BinaryData for CtrlObject {
 impl BinaryData for Note {
     fn read_binary<R: Read>(r: &mut BinaryReader<R>) -> Result<Self> {
         let object = r.read()?;
+        let v3 = r.version() >= 3;
         let kind = match r.read::<u8>()? {
             0 => NoteKind::Click,
             1 => NoteKind::Hold {
-                end_time: r.read::<f32>()? as f64,
-                end_height: r.read::<f32>()? as f64,
+                end_time: if v3 { r.read()? } else { r.read::<f32>()? as f64 },
+                end_height: if v3 { r.read()? } else { r.read::<f32>()? as f64 },
             },
             2 => NoteKind::Flick,
             3 => NoteKind::Drag,
             _ => bail!("invalid note kind"),
         };
-        let time = r.time()? as f64;
-        let height = r.read::<f32>()? as f64;
-        let speed = if r.read()? { r.read::<f32>()? as f64 } else { 1. };
+        let time = if v3 { r.read()? } else { r.time()? as f64 };
+        let height = if v3 { r.read()? } else { r.read::<f32>()? as f64 };
+        let speed = if r.read()? {
+            if v3 {
+                r.read()?
+            } else {
+                r.read::<f32>()? as f64
+            }
+        } else {
+            1.
+        };
         let above = r.read()?;
         let fake = r.read()?;
         let (hitsound, color, fx_color, judge_area) = if r.version() >= 1 {
@@ -428,20 +477,19 @@ impl BinaryData for Note {
             }
             NoteKind::Hold { end_time, end_height } => {
                 w.write_val(1_u8)?;
-                w.write_val(end_time as f32)?;
-                w.write_val(end_height as f32)?;
+                w.write_val(end_time)?;
+                w.write_val(end_height)?;
             }
             NoteKind::Flick => w.write_val(2_u8)?,
             NoteKind::Drag => w.write_val(3_u8)?,
         }
-        w.time(self.time as f32)
-            .with_context(|| format!("failed to write note timestamp at {:.3}s", self.time))?;
-        w.write_val(self.height as f32)?;
+        w.write_val(self.time)?;
+        w.write_val(self.height)?;
         if self.speed == 1.0 {
             w.write_val(false)?;
         } else {
             w.write_val(true)?;
-            w.write_val(self.speed as f32)?;
+            w.write_val(self.speed)?;
         }
         w.write_val(self.above)?;
         w.write_val(self.fake)?;
@@ -571,7 +619,8 @@ impl BinaryData for Chart {
         let mut lines = r.array()?;
         process_lines(&mut lines);
         let settings = r.read()?;
-        Ok(Chart::new(offset, lines, BpmList::new(vec![(0., 60.)]), settings, ChartExtra::default(), HashMap::new()))
+        let bpm_list = if r.version() >= 3 { r.read()? } else { BpmList::new(vec![(0., 60.)]) };
+        Ok(Chart::new(offset, lines, bpm_list, settings, ChartExtra::default(), HashMap::new()))
     }
 
     fn write_binary<W: Write>(&self, w: &mut BinaryWriter<W>) -> Result<()> {
@@ -580,6 +629,7 @@ impl BinaryData for Chart {
         w.write_val(self.offset)?;
         w.array(&self.lines)?;
         w.write(&self.settings)?;
+        w.write(self.bpm_list.borrow().deref())?;
         Ok(())
     }
 }

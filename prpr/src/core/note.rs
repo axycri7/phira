@@ -215,7 +215,7 @@ impl Note {
             return;
         }
         if let Some(time) = config.appear_before_time {
-            if time > res.time {
+            if self.time > time {
                 return;
             }
         }

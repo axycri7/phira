@@ -44,7 +44,7 @@ use std::{
 use tracing::{debug, warn};
 
 const PAUSE_CLICK_INTERVAL: f64 = 0.7;
-const PBC_CACHE_VERSION: &str = "pbc-cache-v2";
+const PBC_CACHE_VERSION: &str = "pbc-cache-v3";
 const PBC_CACHE_DIR: &str = ".phira-pbc-cache";
 
 #[rustfmt::skip]

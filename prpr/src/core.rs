@@ -104,7 +104,7 @@ impl Triple {
 pub struct BpmList {
     /// (beats, time, bpm)
     /// time in seconds
-    elements: Vec<(f64, f64, f64)>,
+    pub(crate) elements: Vec<(f64, f64, f64)>,
     /// cursor for searching, value is the index of `elements`
     cursor: usize,
 }

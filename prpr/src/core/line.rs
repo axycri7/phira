@@ -453,7 +453,7 @@ impl JudgeLine {
                     w if (100..1000).contains(&w) => {
                         config.appear_before = (w as f64 - 100.) / 10.;
                         let beat = bpm_list.beat(res.time);
-                        config.appear_before_time = Some(bpm_list.time_beats(beat - config.appear_before));
+                        config.appear_before_time = Some(bpm_list.time_beats(beat + config.appear_before));
                     }
                     w if (1000..2000).contains(&w) => {
                         // TODO unsupported
